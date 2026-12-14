@@ -176,7 +176,7 @@ def _service_env(service_dir: Path, *, mode: str) -> dict[str, str]:
     env["PYTHONPATH"] = str(service_dir)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["TF_PROVIDER_MODE"] = mode
-    for key in ("TF_BASE_URL", "TF_API_KEY", "TF_TIMEOUT_MS", "TF_MAX_RETRIES"):
+    for key in ("TF_BASE_URL", "TF_API_KEY", "TF_API_KEY_FILE", "TF_TIMEOUT_MS", "TF_MAX_RETRIES"):
         if key in os.environ:
             env[key] = os.environ[key]
     return env
@@ -373,7 +373,11 @@ def _real_run_check(
             evidence=str(evidence),
             detail="real provider run requires TF_ALLOW_REAL=1",
         )
-    if not (os.environ.get("TF_API_KEY") or os.environ.get("OPENAI_API_KEY")):
+    if not (
+        os.environ.get("TF_API_KEY")
+        or os.environ.get("TF_API_KEY_FILE")
+        or os.environ.get("OPENAI_API_KEY")
+    ):
         evidence.write_text("skip: TF_API_KEY is not set\n")
         return CheckResult(
             name="real-run-5",

@@ -1,0 +1,29 @@
+# Build context is this service directory (SPEC §7.4).
+#
+# Everything the runtime needs has to stay in: main.py, config.py, genome.py, graph.py,
+# nodes.py, schemas.py, pyproject.toml, runtime/ — and tools/ (bundled tool code plus its
+# corpus) when the genome calls a bundled tool. Only what a running service never reads is
+# excluded here, so a tool bundle cannot be dropped from the image by accident.
+tests/
+artifacts/
+Dockerfile
+docker-compose.yml
+Makefile
+.dockerignore
+
+# Secrets never enter a layer. .env.example is documentation, so it stays.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# Local tool state, if the context is ever built from a working copy.
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.git/

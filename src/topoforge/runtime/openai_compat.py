@@ -8,13 +8,16 @@ plus client-side validation, then plain text. The verifier node still owns the v
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any
 
 from openai import AsyncOpenAI, BadRequestError, UnprocessableEntityError
 
-from .cost import DEFAULT_PRICING, cost_usd
+from .cost import DEFAULT_PRICING, PricingError, cost_usd
 from .provider import ChatRequest, ChatResponse, ProviderError
+
+logger = logging.getLogger(__name__)
 
 _NEGOTIATION_SIGNALS = ("response_format", "json_schema", "json_object")
 _STRUCTURED_FALLBACK = {"json_schema": "json_object", "json_object": "none", "auto": "json_object"}
@@ -48,6 +51,26 @@ class OpenAICompatProvider:
     @property
     def structured_mode(self) -> str:
         return self._structured_mode
+
+    def _cost(
+        self, response_model: str, requested_model: str, tokens_in: int, tokens_out: int
+    ) -> float:
+        """Price the answer, falling back to the rate of the model the policy asked for.
+
+        A gateway (vLLM, Ollama, an in-house proxy) answers with its own model id, which the
+        default table does not carry; without this the first call would die on PricingError and
+        every run against a custom TF_BASE_URL would return 500. Charging the requested model's
+        rate keeps the run alive without pretending the answer was free.
+        """
+        try:
+            return cost_usd(response_model, tokens_in, tokens_out, pricing=self._pricing)
+        except PricingError:
+            if response_model == requested_model:
+                raise
+            logger.warning(
+                "no price for model %r; charging it at %r's rate", response_model, requested_model
+            )
+            return cost_usd(requested_model, tokens_in, tokens_out, pricing=self._pricing)
 
     def should_fallback(self, message: str) -> bool:
         """Did the endpoint reject the current response_format? Decided from its message."""
@@ -119,11 +142,12 @@ class OpenAICompatProvider:
                 data = json.loads(content)
             except json.JSONDecodeError:
                 data = None
-        cost = cost_usd(completion.model or req.model, tokens_in, tokens_out, pricing=self._pricing)
+        response_model = completion.model or req.model
+        cost = self._cost(response_model, req.model, tokens_in, tokens_out)
         return ChatResponse(
             text=content,
             data=data,
-            model=completion.model or req.model,
+            model=response_model,
             tokens_in=tokens_in,
             tokens_out=tokens_out,
             cost_usd=cost,

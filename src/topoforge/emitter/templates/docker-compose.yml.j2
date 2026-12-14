@@ -1,0 +1,30 @@
+# One-command run of the emitted service (bundled with the service, same as the Dockerfile).
+#
+#   docker compose up --build                 # fixture mode: no key, no network
+#   TF_PROVIDER_MODE=real TF_BASE_URL=... TF_API_KEY=... docker compose up --build
+#
+# Compose also reads a .env file next to this file, which is the tidier way to pass a key: it
+# stays out of the shell history and, because .env is in .dockerignore, out of every layer.
+# For a key that must not appear in `docker inspect` either, mount it and set TF_API_KEY_FILE
+# (see the commented volume below); config.py reads the file when the variable is empty.
+services:
+  service:
+    build: .
+    image: topoforge-service:{{ genome_id }}
+    ports:
+      - "${TF_PORT:-8000}:${TF_PORT:-8000}"
+    environment:
+      TF_PROVIDER_MODE: "${TF_PROVIDER_MODE:-fixture}"
+      TF_BASE_URL: "${TF_BASE_URL:-}"
+      TF_API_KEY: "${TF_API_KEY:-}"
+      TF_API_KEY_FILE: "${TF_API_KEY_FILE:-}"
+      TF_TIMEOUT_MS: "${TF_TIMEOUT_MS:-{{ deadline_ms }}}"
+      TF_MAX_RETRIES: "${TF_MAX_RETRIES:-2}"
+      TF_HOST: "0.0.0.0"
+      TF_PORT: "${TF_PORT:-8000}"
+      TF_AUTH_TOKEN: "${TF_AUTH_TOKEN:-}"
+      TF_TRACE_DIR: "${TF_TRACE_DIR:-}"
+    # volumes:
+    #   - "./tf_api_key:/run/secrets/tf_api_key:ro"
+    #   - "./traces:/traces"
+    # healthcheck: inherited from the image (Dockerfile HEALTHCHECK, /healthz)

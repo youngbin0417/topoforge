@@ -1,13 +1,15 @@
 """Environment configuration. Every TF_* variable is read here and nowhere else.
 
 Keys are never logged, echoed, or written into an artifact: ``api_key`` is only handed to the
-provider constructor.
+provider constructor, and ``api_key_source`` says where it came from ("env", "file", "none") so
+a container log can show that a key was found without showing the key.
 """
 
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 
 def _int(name: str, default: int) -> int:
@@ -15,11 +17,27 @@ def _int(name: str, default: int) -> int:
     return default if raw is None or raw == "" else int(raw)
 
 
+def _api_key() -> tuple[str | None, str]:
+    """``TF_API_KEY`` wins; otherwise the first line of ``TF_API_KEY_FILE`` (a mounted secret)."""
+    raw = os.environ.get("TF_API_KEY")
+    if raw:
+        return raw, "env"
+    path = os.environ.get("TF_API_KEY_FILE")
+    if not path:
+        return None, "none"
+    try:
+        value = Path(path).read_text(encoding="utf-8").strip()
+    except OSError:
+        return None, "file-unreadable"
+    return (value or None), "file" if value else "none"
+
+
 @dataclass(frozen=True)
 class Settings:
     provider_mode: str
     base_url: str | None
     api_key: str | None
+    api_key_source: str
     timeout_ms: int
     max_retries: int
     host: str
@@ -30,10 +48,12 @@ class Settings:
 
 
 def load_settings() -> Settings:
+    api_key, api_key_source = _api_key()
     return Settings(
         provider_mode=os.environ.get("TF_PROVIDER_MODE", "fixture"),
         base_url=os.environ.get("TF_BASE_URL") or None,
-        api_key=os.environ.get("TF_API_KEY") or None,
+        api_key=api_key,
+        api_key_source=api_key_source,
         timeout_ms=_int("TF_TIMEOUT_MS", {{ deadline_ms }}),
         max_retries=_int("TF_MAX_RETRIES", 2),
         host=os.environ.get("TF_HOST", "0.0.0.0"),

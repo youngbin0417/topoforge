@@ -1,4 +1,4 @@
-.PHONY: install test run docker
+.PHONY: install test run docker docker-run up down
 
 install:
 	uv sync
@@ -11,3 +11,16 @@ run:
 
 docker:
 	docker build -t topoforge-service:{{ genome_id }} .
+
+# Same image, real endpoint: put TF_PROVIDER_MODE=real, TF_BASE_URL and TF_API_KEY (or
+# TF_API_KEY_FILE) in .env and run `make docker-run`. --env-file keeps the key out of the
+# shell history.
+docker-run: docker
+	docker run --rm -it -p $${TF_PORT:-8000}:$${TF_PORT:-8000} \
+		$(if $(wildcard .env),--env-file .env,) topoforge-service:{{ genome_id }}
+
+up:
+	docker compose up --build
+
+down:
+	docker compose down
