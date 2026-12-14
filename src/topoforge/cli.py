@@ -21,8 +21,12 @@ from .emitter import emit
 from .errors import CompileError, EmitError, TopoForgeError
 from .evolution import EvolutionResult
 from .evolution import evolve as evolve_run
+from .evolution.bench import bench, compare_runs
+from .evolution.engine import default_provider
+from .evolution.tracks import setup_for
 from .ir import Diagnostic, TopologyGenome, validate_graph
 from .ir.types import ANY
+from .seeds import build_seeds, seed_by_name
 
 app = typer.Typer(
     add_completion=False,
@@ -117,16 +121,26 @@ def evolve(
     split: Annotated[str | None, typer.Option("--split", help="Dataset split (dev)")] = None,
     out: Annotated[Path, typer.Option("--out", help="Runs directory")] = _DEFAULT_RUNS,
     run_id: Annotated[str | None, typer.Option("--run-id", help="Fixed run id (repro)")] = None,
+    sandbox: Annotated[
+        bool, typer.Option("--sandbox", help="Evaluate each item in a resource-limited subprocess")
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
 ) -> None:
     """Evolve a population of genomes; exit 2 when the budget cut the run short."""
-    settings = RunConfig.load(config)
+    try:
+        settings = (
+            RunConfig.load(config) if config is not None else RunConfig.for_track(track or "a")
+        )
+    except KeyError as exc:
+        typer.echo(f"evolve failed: {exc}", err=True)
+        raise typer.Exit(1) from None
     overrides: dict[str, object] = {
         "track": track,
         "seed": seed,
         "generations": generations,
         "max_item_evals": max_item_evals,
         "provider_mode": provider_mode,
+        "sandbox": sandbox or None,
     }
     settings = settings.with_run(
         **{key: value for key, value in overrides.items() if value is not None}
@@ -284,6 +298,108 @@ def emit_command(
         raise typer.Exit(3)
 
 
+def bench_command(
+    track: Annotated[str, typer.Option("--track", help="Benchmark track (a | b)")] = "a",
+    split: Annotated[str, typer.Option("--split", help="heldout | dev | golden")] = "heldout",
+    run: Annotated[
+        Path | None, typer.Option("--run", help="Run directory: bench its best genome")
+    ] = None,
+    genome: Annotated[
+        Path | None, typer.Option("--genome", help="Genome JSON file to bench")
+    ] = None,
+    needle: Annotated[
+        str | None, typer.Option("--seed", help="Seed name (default: every seed of the track)")
+    ] = None,
+    provider_mode: Annotated[
+        str, typer.Option("--provider-mode", help="fixture | simulated | replay | real")
+    ] = "fixture",
+    concurrency: Annotated[int, typer.Option("--concurrency", help="Sequential = 1")] = 1,
+    out: Annotated[Path, typer.Option("--out", help="Bench output root")] = Path("bench"),
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+) -> None:
+    """Measure genomes on a split and write `bench/` (the only reader of `heldout`)."""
+    setup = setup_for(track)
+    settings = RunConfig.for_track(track).with_run(provider_mode=provider_mode)
+    genomes: list[tuple[str, TopologyGenome]] = []
+    if genome is not None:
+        genomes.append((genome.name, _load(genome)))
+    elif run is not None:
+        run_dir = _run_dir(run)
+        best = run_dir / "best.genome.json"
+        if not best.is_file():
+            typer.echo(f"run has no best.genome.json: {run_dir}", err=True)
+            raise typer.Exit(1)
+        genomes.append((run_dir.name, _load(best)))
+    elif needle is not None:
+        genomes.append((needle, seed_by_name(track, needle)))
+    else:
+        genomes = [(genome.lineage.operators[0], genome) for genome in build_seeds(track)]
+    provider = default_provider(settings)
+    try:
+        result = asyncio.run(
+            bench(
+                genomes,
+                track=setup,
+                split=split,
+                provider=provider,
+                out_root=out,
+                concurrency=concurrency,
+                deadline_ms=settings.run.deadline_ms,
+            )
+        )
+    except (PermissionError, FileNotFoundError, KeyError) as exc:
+        typer.echo(f"bench failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "track": result.track,
+                    "split": result.split,
+                    "provider_mode": result.provider_mode,
+                    "report": str(result.report_path),
+                    "rows": [
+                        {
+                            "genome_id": row.genome_id,
+                            "label": row.label,
+                            "metrics": row.metrics.as_report_row(),
+                            "labels": dict(row.labels),
+                            "sla_ok": row.sla_ok,
+                        }
+                        for row in result.rows
+                    ],
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+    typer.echo(f"bench track {result.track} split {result.split} ({result.provider_mode})")
+    for row in result.rows:
+        typer.echo(
+            f"  {row.label} {row.genome_id}  pass_rate {row.metrics.pass_rate:.3f}"
+            f"  p95 {row.metrics.p95_latency_ms:.1f} ms  cost ${row.metrics.cost_usd_per_run:.6f}"
+            f"  [{row.metrics.provider_mode}, n={row.metrics.n_items}]  sla_ok {row.sla_ok}"
+        )
+    typer.echo(f"report -> {result.report_path}")
+
+
+@app.command(name="bench-compare")
+def bench_compare(
+    run_a: Annotated[Path, typer.Argument(help="Track A run directory")],
+    run_b: Annotated[Path, typer.Argument(help="Track B run directory")],
+    out: Annotated[Path, typer.Option("--out", help="Output root")] = Path("bench"),
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+) -> None:
+    """Write the Track A vs Track B structure comparison (AC-3.7)."""
+    try:
+        path = compare_runs(_run_dir(run_a), _run_dir(run_b), out_root=out)
+    except FileNotFoundError as exc:
+        typer.echo(f"compare failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    typer.echo(json.dumps({"report": str(path)}, ensure_ascii=False) if as_json else str(path))
+
+
 @app.command()
 def serve(
     service: Annotated[
@@ -309,6 +425,7 @@ def version(
 
 
 app.command(name="emit")(emit_command)
+app.command(name="bench")(bench_command)
 
 
 def main() -> None:
