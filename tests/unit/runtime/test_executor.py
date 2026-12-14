@@ -448,7 +448,31 @@ async def test_executor_numeric_range_and_enum_rules() -> None:
     assert bad.output["score"] == pytest.approx(0.0)
 
 
-async def test_executor_verifier_repair_on_fail_is_declared_unsupported() -> None:
+async def test_executor_verifier_repair_retries_once_and_keeps_the_repaired_value() -> None:
+    """R-3 runtime half: a failing answer gets one bounded repair call, then the rules rerun."""
+    spec = h.graph(
+        [
+            h.verifier(
+                "check",
+                rules=(VerifierRule(rule_id="s", kind="required_fields", allowed=("answer",)),),
+                on_fail="repair",
+            )
+        ],
+        [],
+        entry="check",
+        outputs={"value": "check.value", "ok": "check.ok", "issues": "check.issues"},
+    )
+    provider = CapturingProvider(replies=[{"answer": "fixed"}])
+    result = await Executor(
+        spec, provider=provider, deadline_ms=5_000, model_policy={"small": "gpt-4.1-mini"}
+    ).run({"in": {}})
+    assert result.output["ok"] is True
+    assert result.output["value"] == {"answer": "fixed"}
+    assert len(provider.requests) == 1
+    assert any("repaired" in issue for issue in result.output["issues"])
+
+
+async def test_executor_verifier_repair_without_a_provider_still_fails_the_item() -> None:
     spec = h.graph(
         [
             h.verifier(
@@ -463,7 +487,28 @@ async def test_executor_verifier_repair_on_fail_is_declared_unsupported() -> Non
     )
     result = await Executor(spec, deadline_ms=5_000).run({"in": {}})
     assert result.output["ok"] is False
-    assert any("not implemented" in issue for issue in result.output["issues"])
+    assert any(issue.startswith("s:") for issue in result.output["issues"])
+
+
+async def test_executor_verifier_repair_that_still_fails_is_not_a_pass() -> None:
+    spec = h.graph(
+        [
+            h.verifier(
+                "check",
+                rules=(VerifierRule(rule_id="s", kind="required_fields", allowed=("answer",)),),
+                on_fail="repair",
+            )
+        ],
+        [],
+        entry="check",
+        outputs={"ok": "check.ok", "issues": "check.issues"},
+    )
+    provider = CapturingProvider(replies=[{"still": "wrong"}])
+    result = await Executor(
+        spec, provider=provider, deadline_ms=5_000, model_policy={"small": "gpt-4.1-mini"}
+    ).run({"in": {}})
+    assert result.output["ok"] is False
+    assert any("did not satisfy" in issue for issue in result.output["issues"])
 
 
 async def test_executor_fanout_variants_reach_downstream_llm() -> None:
@@ -511,3 +556,78 @@ def test_evaluate_condition_operators() -> None:
     assert evaluate_condition(Condition(field="tags.0", op="eq", value="x"), payload)
     assert evaluate_condition(Condition(field="missing", op="exists"), payload) is False
     assert evaluate_condition(Condition(field="a.b", op="lt", value="text"), payload) is False
+
+
+# --- Phase 3: conditional branch merge --------------------------------------------------------
+
+
+async def test_executor_merge_join_fires_on_one_arriving_branch() -> None:
+    """A router that skips a branch must not lose the merge behind it (S-5, R-3)."""
+    spec = h.graph(
+        [
+            h.router(
+                "route",
+                branches=(
+                    h.branch("short", field="", op="matches", value=r"\A[0-9]+\Z"),
+                    h.branch("long", field="", op="exists", value=None),
+                ),
+                default="long",
+            ),
+            h.llm("cheap"),
+            h.llm("full"),
+            h.join("merge", arity=2, mode="merge"),
+        ],
+        [
+            h.edge("route.value", "cheap.context", when="short"),
+            h.edge("route.value", "full.context", when="long"),
+            h.edge("cheap.data", "merge.in_0"),
+            h.edge("full.data", "merge.in_1"),
+        ],
+        entry="route",
+        outputs={"final": "merge.out"},
+    )
+    result = await Executor(
+        spec,
+        provider=FixtureProvider(),
+        deadline_ms=5_000,
+        model_policy={"small": "gpt-4.1-mini"},
+    ).run({"in": "12345"})
+    statuses = {span.node: span.status for span in result.trace}
+    assert statuses["cheap"] == "ok"
+    assert "full" not in statuses  # skipped, never executed
+    assert statuses["merge"] == "ok"
+    assert result.output["final"] is not None
+
+
+async def test_executor_vote_join_still_needs_two_branches() -> None:
+    """A vote of one is not a vote: a one-branch vote join is skipped, not counted as agreement."""
+    spec = h.graph(
+        [
+            h.router(
+                "route",
+                branches=(
+                    h.branch("short", field="", op="matches", value=r"\A[0-9]+\Z"),
+                    h.branch("long", field="", op="exists", value=None),
+                ),
+                default="long",
+            ),
+            h.llm("cheap"),
+            h.llm("full"),
+            h.join("vote", arity=2, mode="vote"),
+        ],
+        [
+            h.edge("route.value", "cheap.context", when="short"),
+            h.edge("route.value", "full.context", when="long"),
+            h.edge("cheap.data", "vote.in_0"),
+            h.edge("full.data", "vote.in_1"),
+        ],
+        entry="route",
+        outputs={"final": "vote.out"},
+    )
+    with pytest.raises(NodeExecutionError):
+        await Executor(
+            spec,
+            provider=FixtureProvider(),
+            deadline_ms=5_000,
+            model_policy={"small": "gpt-4.1-mini"},
+        ).run({"in": "12345"})

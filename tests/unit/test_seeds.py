@@ -56,9 +56,10 @@ def test_every_phase2_seed_is_valid_and_marked() -> None:
     assert [genome.lineage.operators[0] for genome in seeds] == [
         "seed:naive",
         "seed:parallel",
+        "seed:router",
         "seed:verified",
     ]
-    assert len({genome.genome_id for genome in seeds}) == 3
+    assert len({genome.genome_id for genome in seeds}) == 4
 
 
 def test_phase2_seeds_are_deterministic() -> None:
