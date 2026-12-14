@@ -295,12 +295,15 @@ def emit(
         encoding="utf-8",
     )
     (out_path / "Makefile").write_text(
-        ".PHONY: install test run docker\n\n"
+        ".PHONY: install test run docker docker-run up down\n\n"
         "install:\n\tcd service && uv sync\n\n"
         "test:\n\tcd service && uv run pytest -q tests\n\n"
         "run:\n\tcd service && TF_PROVIDER_MODE=fixture uv run uvicorn main:app --port 8000\n\n"
         f"docker:\n\tcd service && docker build -t topoforge-service:"
-        f"{genome.genome_id or genome.content_hash()} .\n",
+        f"{genome.genome_id or genome.content_hash()} .\n\n"
+        "docker-run:\n\tcd service && $(MAKE) docker-run\n\n"
+        "up:\n\tcd service && docker compose up --build\n\n"
+        "down:\n\tcd service && docker compose down\n",
         encoding="utf-8",
     )
     return EmissionResult(out_dir=out_path, manifest=manifest, gate=gate, diagnostics=diagnostics)

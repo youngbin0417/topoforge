@@ -94,6 +94,7 @@ curl -s -X POST localhost:8000/v1/run \
 ```bash
 make check      # ruff + format + import contracts + no-framework check + mypy + pytest
 make gate       # emit + 8-step gate (step 8 needs TF_ALLOW_REAL=1 and TF_API_KEY)
+make docker-context # no daemon: check what the image build would carry (both tracks)
 make docker-check   # build the emitted image, assert its healthcheck and /v1/run (needs Docker)
 ```
 
@@ -114,6 +115,61 @@ uv run python scripts/verify_claims.py                     # every number needs 
 uv run python scripts/reflective_ablation.py --seeds 5      # R-1..R-4 on vs off
 ```
 
+## Docker
+
+The emitted service ships its own image: multi-stage `python:3.12-slim`, uid 10001, no build
+tools in the final layer, `HEALTHCHECK` on `/healthz`, and `CMD ["python", "main.py"]` so
+`TF_HOST`/`TF_PORT` decide where it listens. The build context is `build/<track>/service/`:
+`.dockerignore` keeps `tests/`, `artifacts/`, `.env` and key files out, while the Track B tool
+bundle (`tools/` and its 12,000-document corpus) stays in.
+
+```bash
+make docker-context   # no daemon needed: what the image would carry (both tracks)
+make docker-check     # build, boot, /healthz, /v1/run, health status, TF_PORT override
+make docker-check-b   # Track B: the bundled runbook search answers inside the image
+```
+
+Fixture mode — no key, no network:
+
+```bash
+make docker-build
+docker run --rm -p 8000:8000 topoforge-service:check
+```
+
+Real endpoint: the same image, only `TF_BASE_URL` and the key change (D-1). The URL carries the
+path — a bare host is not enough:
+
+```bash
+# .env is git-ignored and .dockerignore'd, so the key never reaches a layer
+cat > .env <<'EOF'
+TF_PROVIDER_MODE=real
+TF_BASE_URL=https://api.openai.com/v1     # or http://vllm:8000/v1, https://gw.internal/openai/v1
+TF_API_KEY=sk-...
+EOF
+make docker-run PROVIDER_MODE=real ENV_FILE=.env
+
+# or let compose read .env itself (build/<track>/service/docker-compose.yml is emitted too)
+make docker-up
+
+# or keep the key out of `docker inspect` as well: mount it and point TF_API_KEY_FILE at it
+docker run --rm -p 8000:8000 \
+  -e TF_PROVIDER_MODE=real -e TF_BASE_URL=http://vllm:8000/v1 \
+  -e TF_API_KEY_FILE=/run/secrets/tf_api_key \
+  -v "$PWD/tf_api_key:/run/secrets/tf_api_key:ro" topoforge-service:check
+```
+
+The container's first log line says which endpoint is in effect without printing the key:
+
+```text
+INFO topoforge.service provider mode=real base_url=http://vllm:8000/v1 key_source=file listen=0.0.0.0:8000
+```
+
+`TF_PORT=9000` moves the listener and the healthcheck together (`docker-compose.yml` publishes
+`${TF_PORT}`), so publish the same port on the host: `-p 9000:9000 -e TF_PORT=9000`.
+
+`docs/docker-verification.md` records what a machine without a Docker daemon can still prove
+about this image, and exactly what it cannot.
+
 ## What is where
 
 | Path | Role |
@@ -129,6 +185,7 @@ uv run python scripts/reflective_ablation.py --seeds 5      # R-1..R-4 on vs off
 | `src/topoforge/benchmarks/track_a/` | Track A schema, synthetic golden + dev sets and the pure field-level scorer |
 | `src/topoforge/benchmarks/track_b/` | incident schema (12 causes), synthetic generator, 12k runbook corpus + BM25 tool, scorer, simulated stand-in |
 | `src/topoforge/cli.py` | `validate` / `evolve` / `archive ls` / `pareto` / `bench` / `bench-compare` / `emit` / `serve` / `version` |
+| `scripts/` | claim checker, reflective ablation, framework-import guard, Docker context check, seed dump |
 | `seeds/track_a/` | hand-written `seed:verified` genome (synthetic, no customer data) |
 | `tests/` | unit, integration (IR → runtime → emit → run), conformance (emitted contract) |
 
@@ -137,6 +194,13 @@ uv run python scripts/reflective_ablation.py --seeds 5      # R-1..R-4 on vs off
 One provider adapter covers OpenAI, vLLM, Ollama and in-house gateways: set `TF_BASE_URL` and
 `TF_API_KEY` (and `TF_PROVIDER_MODE=real`). Keys live only in `.env`, never in code, logs, or
 artifacts; `manifest` records `api_key_present`, never the key.
+
+`TF_API_KEY_FILE` reads the same key from a mounted file (`/run/secrets/tf_api_key`); `config.py`
+uses it only when `TF_API_KEY` is empty, and the boot log reports `key_source` instead of the key.
+The emitted service reads `TF_*` names only — `OPENAI_API_KEY` is forwarded by the emit gate's
+real-provider step, not read by the service. A gateway that answers with its own model id (vLLM,
+Ollama) is charged at the rate of the model the policy asked for, with a warning; add that model
+to the table in `runtime/cost.py` for an exact number.
 
 `--provider-mode` has four values: `fixture` (schema-only answers), `simulated` (a deterministic
 triage stand-in with a modelled defect rate, for structure experiments), `replay` (recorded
@@ -159,4 +223,6 @@ keeps its results with `budget_truncated: true` instead of pretending to have fi
 Phase 1 (IR, runtime, emitter, Track A scorer, CLI, gate), Phase 2 (structural mutation, ASHA,
 archive) and Phase 3 (reflective mutation, Track B, branch merge, bench, sandbox) are implemented;
 Track A/B real-provider numbers stay `[T2]` until they are measured with a real key. See
-`docs/phase3-verification.md` for the current record, including what is **not** verified.
+`docs/phase3-verification.md` for the current record, including what is **not** verified, and
+`docs/docker-verification.md` for the image: build context, env passthrough and what still needs a
+Docker daemon.

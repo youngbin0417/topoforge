@@ -223,6 +223,36 @@ async def test_openai_compat_negotiates_structured_output_downwards() -> None:
     await provider.aclose()
 
 
+async def test_openai_compat_prices_a_gateway_model_at_the_requested_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """vLLM/Ollama answer with their own model id; a custom TF_BASE_URL must still cost out."""
+
+    class _GatewayCompletion(_FakeCompletion):
+        model = "Qwen2.5-7B-Instruct"
+
+    class _GatewayCompletions(_FakeCompletions):
+        async def create(self, **kwargs: Any) -> Any:
+            self.calls.append(kwargs)
+            return _GatewayCompletion()
+
+    class _GatewayChat(_FakeChat):
+        def __init__(self, calls: list[dict[str, Any]]) -> None:
+            self.completions = _GatewayCompletions(calls)
+
+    class _GatewayClient(_FakeClient):
+        def __init__(self, calls: list[dict[str, Any]]) -> None:
+            self.chat = _GatewayChat(calls)
+
+    provider = OpenAICompatProvider(api_key="test-key-not-real", base_url="https://example.test/v1")
+    monkeypatch.setattr(provider, "_client", _GatewayClient([]))
+
+    response = await provider.chat(_request())
+    assert response.model == "Qwen2.5-7B-Instruct"
+    assert response.cost_usd == pytest.approx((100 * 0.40 + 20 * 1.60) / 1_000_000)
+    await provider.aclose()
+
+
 def test_chat_response_is_frozen() -> None:
     response = ChatResponse(text="x")
     with pytest.raises(dataclasses.FrozenInstanceError):

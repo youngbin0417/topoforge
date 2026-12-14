@@ -450,6 +450,8 @@ def generate_tree(genome: TopologyGenome, *, track: str) -> GeneratedTree:
         ("config.py.j2", "service/config.py"),
         ("pyproject.toml.j2", "service/pyproject.toml"),
         ("Dockerfile.j2", "service/Dockerfile"),
+        ("dockerignore.j2", "service/.dockerignore"),
+        ("docker-compose.yml.j2", "service/docker-compose.yml"),
         ("Makefile.j2", "service/Makefile"),
         ("env.example.j2", "service/.env.example"),
         ("tests/test_smoke.py.j2", "service/tests/test_smoke.py"),
@@ -458,7 +460,6 @@ def generate_tree(genome: TopologyGenome, *, track: str) -> GeneratedTree:
         template = environment.get_template(template_name)
         files[target] = template.render(**context)
     files["service/tests/__init__.py"] = ""
-    files["service/.dockerignore"] = "tests/\nartifacts/\n.env\n__pycache__/\n"
     files.update(render_tool_files(bundles))
     data: dict[str, bytes] = {
         path: blob for bundle in bundles for path, blob in bundle.data_files.items()
