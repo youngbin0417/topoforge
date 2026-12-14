@@ -150,8 +150,9 @@ def _point_mark(point: ChartPoint, cx: float, cy: float) -> str:
 
 def _tooltip(point: ChartPoint, axis: Axis) -> str:
     x_text = f"cost/run {_money(point.x)}" if axis == "cost" else f"p95 {_millis(point.x)} ms"
+    name = point.label or _LABELS.get(point.kind, point.genome_id)
     lines = [
-        f"{point.label} · {point.genome_id}",
+        f"{name} · {point.genome_id}",
         f"pass_rate {point.y:.3f} · {x_text}",
         f"provider_mode={point.provider_mode} · n_items={point.n_items} · {point.evidence}",
     ]

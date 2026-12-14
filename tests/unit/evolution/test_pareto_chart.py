@@ -147,6 +147,29 @@ def test_chart_latency_axis_relabels_the_x_axis() -> None:
     assert "p95 지연 (ms)" in svg
 
 
+def test_every_tooltip_names_its_candidate() -> None:
+    svg = render_pareto_chart(
+        [
+            _panel(
+                [
+                    _point("baseline", 0.0, 0.0),
+                    _point("front", 0.001, 0.8, label="R1", rank=1),
+                    _point("dominated", 0.003, 0.4),
+                ]
+            )
+        ],
+        title="c",
+    )
+    root = ElementTree.fromstring(svg)
+    first_lines = [
+        (element.text or "").splitlines()[0]
+        for element in root.iter()
+        if element.tag.endswith("title")
+    ]
+    assert all(not line.startswith(" ·") for line in first_lines)
+    assert "지배된 후보 · g_dominated" in first_lines
+
+
 def test_chart_tooltip_carries_the_conditions_of_the_point() -> None:
     svg = render_pareto_chart(
         [_panel([_point("front", 0.0016, 0.625, label="R1", rank=1)])], title="c"
