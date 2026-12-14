@@ -12,7 +12,8 @@ from genome import DEADLINE_MS, GENOME_ID, MAX_COST_USD_PER_RUN, MODEL_POLICY, T
 from graph import build_graph
 from runtime.provider import provider_from_mode
 from runtime.server import ServiceConfig, ServiceRuntime, create_app
-from schemas import GRAPH_INPUT_SCHEMA, GRAPH_OUTPUT_SCHEMA
+from schemas import GRAPH_INPUT_SCHEMA, GRAPH_OUTPUT_SCHEMA{% if bundled_tools %}
+from tools import build_tool_registry{% endif %}
 
 
 def build_service() -> ServiceRuntime:
@@ -39,7 +40,8 @@ def build_service() -> ServiceRuntime:
         ),
         graph=build_graph(),
         provider=provider,
-        model_policy=MODEL_POLICY,
+        model_policy=MODEL_POLICY,{% if bundled_tools %}
+        tools=build_tool_registry(),{% endif %}
     )
 
 

@@ -1642,12 +1642,17 @@ build/{track}/
 │   │   ├── executor.py        # runtime/executor.py 복사
 │   │   ├── trace.py
 │   │   └── deadline.py
+│   ├── tools/                 # 게놈이 번들 툴을 부를 때만 생긴다
+│   │   ├── __init__.py        # build_tool_registry(): 내장 툴 + 번들 툴 등록
+│   │   ├── runbook_search.py  # BM25 검색기 (런북 12,000건)
+│   │   └── data/runbooks.jsonl.gz
 │   ├── config.py              # TF_* 환경변수
 │   ├── Dockerfile
 │   ├── .env.example
 │   └── tests/
 │       ├── test_smoke.py
-│       └── test_schemas.py
+│       ├── test_schemas.py
+│       └── test_tools.py      # 번들 툴이 자기 데이터로 답하는지 (있을 때만)
 ├── artifacts/
 │   ├── genome.json
 │   ├── metrics.json
@@ -1656,6 +1661,10 @@ build/{track}/
 ├── EVAL_REPORT.md
 └── Makefile                   # install / test / run / docker
 ```
+
+`tools/`는 게놈이 `tool` 노드에서 내장(`echo`, `word_count`)이 아닌 툴을 이름으로 부를 때만 생긴다.
+툴 구현과 데이터는 `service/` 안에 함께 실려, 방출 코드가 엔진도 네트워크도 없이 그 툴을 실행한다
+(N-15). 어느 툴이 어느 파일로 실렸는지는 `emission_manifest.json`의 `bundled_tools`가 기록한다.
 
 `emission_manifest.json`:
 
@@ -1667,6 +1676,10 @@ build/{track}/
   "genome_hash": "9a1f...",
   "code_hash": "sha256:...",       // 생성 파일 전체의 정규화 해시
   "files": [{"path": "service/graph.py", "sha256": "..."}],
+  "bundled_tools": [              // 게놈이 부르는 툴의 코드·데이터. 없으면 빈 배열
+    {"name": "runbook_search", "module": "tools/runbook_search.py", "records": 12000,
+     "data_files": ["service/tools/data/runbooks.jsonl.gz"]}
+  ],
   "checks": [
     {"name": "ruff", "status": "pass", "evidence": "gate/ruff.txt"},
     {"name": "mypy-strict", "status": "pass", "evidence": "gate/mypy.txt"},
