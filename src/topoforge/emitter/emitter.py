@@ -23,6 +23,7 @@ from ..errors import CompileError, EmitError
 from ..ir import Diagnostic, TopologyGenome, validate_graph
 from .codegen import GeneratedTree, generate_tree, preflight_diagnostics
 from .gate import GateReport, run_gate
+from .toolbundle import tool_signatures
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,10 @@ def _write_tree(tree: GeneratedTree, out_dir: Path, *, clean: bool) -> Path:
         target = out_dir / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
+    for relative, blob in tree.data.items():
+        target = out_dir / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(blob)
     return service_dir
 
 
@@ -134,6 +139,14 @@ def _eval_report(
     warnings = [d for d in diagnostics if d.severity == "warning"]
     warning_rows = "\n".join(f"- {d.code}: {d.message}" for d in warnings) or "- 없음"
     lineage = ", ".join(genome.lineage.operators) or "-"
+    bundles = manifest.get("bundled_tools", [])
+    bundle_row = (
+        ", ".join(
+            f"{bundle['name']} (`{bundle['module']}`, 데이터 {bundle['records']:,}건)"
+            for bundle in bundles
+        )
+        or "없음 (내장 툴만)"
+    )
     return f"""# EVAL_REPORT — {genome.genome_id or genome.content_hash()} (track {track})
 
 > 이 리포트는 방출 시점의 **증거 요약**이다. `provider_mode="fixture"` 수치는 구조 검증이며
@@ -169,6 +182,7 @@ Phase 1은 손으로 쓴 `seed:verified` 1개만 방출한다. 비교표는 Phas
 | 최대 루프 반복 | {structure["max_loop_iterations"]} |
 | 계보 연산 | {lineage} |
 | 모델 정책 | `{json.dumps(dict(genome.model_policy.tiers), ensure_ascii=False)}` |
+| 번들 툴 | {bundle_row} |
 
 ## 5. 실패 분석 (게이트)
 
@@ -218,7 +232,9 @@ def emit(
 ) -> EmissionResult:
     """Emit ``genome`` into ``out_dir`` and (by default) run the emit gate."""
     track = track or "a"
-    diagnostics = tuple(validate_graph(genome.graph)) + tuple(preflight_diagnostics(genome))
+    diagnostics = tuple(validate_graph(genome.graph, tools=tool_signatures(genome))) + tuple(
+        preflight_diagnostics(genome)
+    )
     error_codes = [d for d in diagnostics if d.severity == "error"]
     if error_codes:
         raise CompileError(
@@ -260,6 +276,15 @@ def emit(
             for path in sorted(files)
         ],
         "checks": [] if gate is None else gate.as_dicts(),
+        "bundled_tools": [
+            {
+                "name": bundle.name,
+                "module": bundle.module,
+                "records": bundle.records,
+                "data_files": sorted(bundle.data_files),
+            }
+            for bundle in tree.bundles
+        ],
         "emit_verified": bool(gate is not None and gate.emit_verified),
     }
     (artifacts_dir / "emission_manifest.json").write_text(

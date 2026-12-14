@@ -14,7 +14,7 @@ import json
 import pprint
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +39,13 @@ from ..ir import (
 from ..ir.schema import render_schema_module
 from ..runtime import ir_bridge, spec
 from ..runtime.tools import BUILTIN_TOOL_NAMES
+from .toolbundle import (
+    BUNDLED_TOOL_SIGNATURES,
+    BundledTool,
+    bundled_tools_for,
+    missing_tool_names,
+    render_tool_files,
+)
 
 _TEMPLATES = Path(__file__).with_name("templates")
 _RUNTIME_DIR = Path(__file__).resolve().parents[1] / "runtime"
@@ -59,14 +66,20 @@ _RUNTIME_MODULES = (
 
 @dataclass(frozen=True)
 class GeneratedTree:
-    """Relative path → file content, before formatting."""
+    """Relative path → file content, before formatting.
+
+    ``files`` holds the generated sources; ``data`` holds binary assets (a bundled corpus)
+    and ``bundles`` describes the tools those assets belong to.
+    """
 
     files: dict[str, str]
     graph_input: TopoType
     graph_output: TopoType
+    data: dict[str, bytes] = field(default_factory=dict)
+    bundles: tuple[BundledTool, ...] = ()
 
     def paths(self) -> tuple[str, ...]:
-        return tuple(sorted(self.files))
+        return tuple(sorted((*self.files, *self.data)))
 
 
 def _camel(name: str) -> str:
@@ -412,6 +425,7 @@ def generate_tree(genome: TopologyGenome, *, track: str) -> GeneratedTree:
         autoescape=False,
         keep_trailing_newline=True,
     )
+    bundles = bundled_tools_for(genome)
     context: dict[str, Any] = {
         "genome_id": genome.genome_id or genome.content_hash(),
         "version": __version__,
@@ -423,6 +437,7 @@ def generate_tree(genome: TopologyGenome, *, track: str) -> GeneratedTree:
         "model_policy": dict(genome.model_policy.tiers),
         "node_names": sorted(graph.nodes),
         "uses_tools": any(isinstance(node, ToolNode) for node in graph.nodes.values()),
+        "bundled_tools": [bundle.name for bundle in bundles],
     }
     files: dict[str, str] = {}
     schema_source, _names = _render_schemas_module(graph)
@@ -444,6 +459,10 @@ def generate_tree(genome: TopologyGenome, *, track: str) -> GeneratedTree:
         files[target] = template.render(**context)
     files["service/tests/__init__.py"] = ""
     files["service/.dockerignore"] = "tests/\nartifacts/\n.env\n__pycache__/\n"
+    files.update(render_tool_files(bundles))
+    data: dict[str, bytes] = {
+        path: blob for bundle in bundles for path, blob in bundle.data_files.items()
+    }
     for module in _RUNTIME_MODULES:
         source_path = _RUNTIME_DIR / module
         if not source_path.is_file():
@@ -456,16 +475,14 @@ def generate_tree(genome: TopologyGenome, *, track: str) -> GeneratedTree:
         files=files,
         graph_input=entry_input_type(graph),
         graph_output=output_type(graph),
+        data=data,
+        bundles=bundles,
     )
 
 
 def check_tool_support(genome: TopologyGenome) -> list[str]:
     """Tools an emitted service cannot supply are an emit-time error, not a runtime surprise."""
-    return [
-        node.tool.name
-        for node in genome.graph.nodes.values()
-        if isinstance(node, ToolNode) and node.tool.name not in BUILTIN_TOOL_NAMES
-    ]
+    return missing_tool_names(genome)
 
 
 def preflight_diagnostics(genome: TopologyGenome) -> list[Diagnostic]:
@@ -499,7 +516,8 @@ def preflight_diagnostics(genome: TopologyGenome) -> list[Diagnostic]:
                 severity="error",
                 message=(
                     f"tool '{tool_name}' has no emitted implementation "
-                    f"(built-ins: {sorted(BUILTIN_TOOL_NAMES)})"
+                    f"(built-ins: {sorted(BUILTIN_TOOL_NAMES)}, "
+                    f"bundled: {sorted(BUNDLED_TOOL_SIGNATURES)})"
                 ),
             )
         )

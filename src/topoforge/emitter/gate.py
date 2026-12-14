@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -25,6 +26,7 @@ from ..runtime.provider import synthesize
 
 _COMMAND_TIMEOUT_S = 300
 _BOOT_BUDGET_S = 5.0
+_CACHE_DIRS = ("__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache")
 _TOP_FORGE_IMPORT = re.compile(r"^\s*(?:from|import)\s+topoforge\b", re.MULTILINE)
 _BANNED_FRAMEWORKS = ("langgraph", "langchain", "autogen", "crewai", "dspy")
 
@@ -180,6 +182,18 @@ def _service_env(service_dir: Path, *, mode: str) -> dict[str, str]:
     return env
 
 
+def _clean_caches(service_dir: Path) -> None:
+    """Drop tool caches the gate itself created: a delivered tree carries none.
+
+    ``_service_files`` never hashes these, so neither ``code_hash`` nor verification changes;
+    only the bytes left on disk do (mypy's cache alone is tens of megabytes per emit).
+    """
+    for name in _CACHE_DIRS:
+        for path in service_dir.rglob(name):
+            if path.is_dir():
+                shutil.rmtree(path, ignore_errors=True)
+
+
 def run_gate(
     service_dir: Path,
     artifacts_dir: Path,
@@ -255,6 +269,7 @@ def run_gate(
         _stop(process, log_file)
 
     checks.append(_real_run_check(service_dir, gate_dir, input_schema, output_schema))
+    _clean_caches(service_dir)
     return GateReport(checks=tuple(checks))
 
 

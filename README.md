@@ -58,7 +58,9 @@ flowchart LR
   executor + FastAPI, no `topoforge` import, no graph framework — then runs the 8-step gate
   (ruff, ruff-format, mypy --strict, pytest, dependency check, boot + `/healthz`, contract, five
   real-provider runs). A step that did not run is recorded as `skip`, never as a pass, so
-  `emit_verified` stays `false` without a real run.
+  `emit_verified` stays `false` without a real run. A tool the genome names travels with it:
+  `service/tools/` carries the implementation and its corpus (the Track B runbook search and its
+  12,000 documents), so the delivered service needs neither the engine nor a network to answer.
 - **Every number carries its `provider_mode`.** `fixture` describes structure only, and
   `scripts/verify_claims.py` re-checks that mechanically in the reports.
 

@@ -30,6 +30,7 @@ from .deadline import (
 from .executor import Executor, RunResult
 from .provider import Provider
 from .spec import GraphSpec
+from .tools import ToolRegistry
 from .validate import validate_instance
 
 PROBLEM_BASE = "https://topoforge.dev/errors"
@@ -98,17 +99,21 @@ class ServiceRuntime:
         graph: GraphSpec,
         provider: Provider,
         model_policy: Mapping[str, str] | None = None,
+        tools: ToolRegistry | None = None,
     ) -> None:
         self.config = config
         self.graph = graph
         self.provider = provider
         self.model_policy = dict(model_policy or {})
+        # ``None`` means the built-ins only; a service that bundles a tool passes its registry.
+        self.tools = tools
         self.metrics = MetricsStore()
 
     def build_executor(self, deadline_ms: int | None = None) -> Executor:
         return Executor(
             self.graph,
             provider=self.provider,
+            tools=self.tools,
             model_policy=self.model_policy,
             deadline_ms=self.config.deadline_ms if deadline_ms is None else deadline_ms,
             cost_budget_usd=self.config.max_cost_usd_per_run,
