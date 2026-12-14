@@ -29,6 +29,7 @@ _PLOT_WIDTH = 340
 _PLOT_TOP = 116
 _PLOT_HEIGHT = 236
 _HEIGHT = 416
+_LEGEND_SLOT = 150
 
 _COLOURS = {
     "text": "#57606a",
@@ -200,13 +201,15 @@ def _legend_entry(kind: PointKind, cursor: float) -> str:
 
 
 def _legend(points: Sequence[ChartPoint], *, has_sla: bool) -> str:
+    """One row of entries on a fixed pitch, so a longer Korean label cannot run into the next."""
     parts: list[str] = []
-    cursor = float(_LEFT)
+    slot = float(_LEFT)
     for kind in _LEGEND_ORDER:
         if not any(point.kind == kind for point in points):
             continue
-        parts.append(_legend_entry(kind, cursor))
-        cursor += 34 + 12.5 * len(_LABELS[kind])
+        parts.append(_legend_entry(kind, slot))
+        slot += _LEGEND_SLOT
+    cursor = slot
     if has_sla:
         parts.append(
             f'<line x1="{_num(cursor)}" y1="54" x2="{_num(cursor + 18)}" y2="54" '

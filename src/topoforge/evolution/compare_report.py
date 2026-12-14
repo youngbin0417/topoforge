@@ -472,13 +472,12 @@ def _chart_panel(track: TrackComparison, axis: Axis) -> ChartPanel:
     if not any(item.genome_id == track.best.genome_id for item in points):
         points.append(point(track.best, "best", "best"))
     points.extend(point(row, "dominated", "") for row in track.dominated)
-    subtitle = f"run `{track.run_id}` · provider_mode={track.provider_mode} · {track.evidence}"
+    subtitle = f"run `{track.run_id}` · {track.provider_mode} {track.evidence}"
     if not track.sla_satisfied:
-        subtitle += " · SLA 충족 후보 없음"
+        subtitle += " · SLA 미충족"
     span = max((item.x for item in points), default=0.0)
     if span <= 0:
-        axis_name = "cost" if axis == "cost" else "p95"
-        subtitle += f" · {axis_name} 폭 0(한 점에 모임)"
+        subtitle += " · x 폭 0"
     return ChartPanel(
         title=f"Track {track.track.upper()}",
         subtitle=subtitle,
