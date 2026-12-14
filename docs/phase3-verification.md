@@ -12,8 +12,8 @@
 ```bash
 cd projects/topoforge
 uv sync
-uv run pytest                                        # 376 passed in 39.8s
-uv run ruff check . && uv run ruff format --check .   # errors 0 / 128 files unchanged
+uv run pytest                                        # 381 passed in 41.8s
+uv run ruff check . && uv run ruff format --check .   # errors 0 / 130 files unchanged
 uv run mypy --strict src                             # no issues (66 files)
 uv run lint-imports                                  # 4 contracts kept
 uv run python scripts/check_no_graph_frameworks.py src
@@ -53,8 +53,8 @@ uv run python scripts/reflective_ablation.py --seeds 5 --generations 3 --items 4
 ### 3.1 정적 검증 · 테스트
 
 ```text
-376 passed in 39.80s
-ruff check: All checks passed / ruff format --check: 128 files already formatted
+381 passed in 41.83s
+ruff check: All checks passed / ruff format --check: 130 files already formatted
 mypy --strict src: Success: no issues found in 66 source files
 lint-imports: 4 kept, 0 broken (ir-is-pure / layers / eval-does-not-mutate / mutator-stays-pure)
 check_no_graph_frameworks: OK: no graph-framework imports
