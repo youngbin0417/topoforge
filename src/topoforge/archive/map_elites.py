@@ -129,21 +129,38 @@ class Elite:
         }
 
 
-def rank_key(
-    elite: Elite, sla: SlaSpec, weights: FitnessWeights
-) -> tuple[int, float, float, float, str]:
-    """Lexicographic replacement order (SPEC §6.2)."""
+# p95 is a measured number. Two runs of the *same* genome differ by a fraction of a millisecond
+# in-process and by a few percent on a provider, with no change in behaviour — so a difference
+# below max(1 ms, 1%) is not a difference. Without this floor the wall clock picks which of two
+# otherwise identical elites holds a cell, and AC-2.6 (bit-for-bit rerun) cannot hold.
+P95_NOISE_FLOOR = 0.01
+P95_ABSOLUTE_FLOOR_MS = 1.0
+
+
+def _same_p95(left: float, right: float) -> bool:
+    floor = max(P95_ABSOLUTE_FLOOR_MS, P95_NOISE_FLOOR * max(left, right))
+    return abs(left - right) < floor
+
+
+def rank_key(elite: Elite, sla: SlaSpec, weights: FitnessWeights) -> tuple[int, float, float, str]:
+    """Deterministic part of the replacement order (SPEC §6.2): SLA, fitness, cost, hash."""
     return (
         0 if sla_ok(elite.metrics, sla) else 1,
         -fitness(elite.metrics, sla, weights),
         elite.metrics.cost_usd_per_run,
-        elite.metrics.p95_latency_ms,
         elite.genome.genome_id,
     )
 
 
 def better(candidate: Elite, current: Elite, sla: SlaSpec, weights: FitnessWeights) -> bool:
-    return rank_key(candidate, sla, weights) < rank_key(current, sla, weights)
+    """True when ``candidate`` replaces ``current`` in its cell (SPEC §6.2, p95 within noise)."""
+    left = rank_key(candidate, sla, weights)
+    right = rank_key(current, sla, weights)
+    if left[:3] != right[:3]:
+        return left[:3] < right[:3]
+    if not _same_p95(candidate.metrics.p95_latency_ms, current.metrics.p95_latency_ms):
+        return candidate.metrics.p95_latency_ms < current.metrics.p95_latency_ms
+    return candidate.genome.genome_id < current.genome.genome_id
 
 
 class Archive:
