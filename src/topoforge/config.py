@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from .benchmarks.track_a.scoring import TRACK_A_SLA_VALUES
+from .benchmarks.track_b.scoring import TRACK_B_SLA_VALUES
 from .eval.metrics import FitnessWeights, ProviderMode, SlaSpec
 
 Objective = Literal["cost", "latency", "balanced"]
@@ -32,6 +34,9 @@ class RunSection(BaseModel):
     concurrency: int = Field(default=8, ge=1, le=64)
     deadline_ms: int = Field(default=30_000, ge=100)
     provider_mode: ProviderMode = "fixture"
+    # Subprocess isolation for evaluation (SPEC §5.7). Off by default: it costs a process per
+    # item and the fixture provider is already deterministic.
+    sandbox: bool = False
 
 
 class DatasetSection(BaseModel):
@@ -60,11 +65,12 @@ class ArchiveSection(BaseModel):
 
 
 class MutationSection(BaseModel):
-    """Operator weights. Phase 2 ships S-1..S-4 and C-1, so ``reflective`` stays at 0."""
+    """Operator weights (SPEC §5.6: S:R:C = 6:5:2)."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     structural: float = Field(default=6.0, ge=0)
+    reflective: float = Field(default=5.0, ge=0)
     crossover: float = Field(default=2.0, ge=0)
     max_nodes: int = Field(default=12, ge=2, le=64)
     max_prompt_growth: float = Field(default=0.2, ge=0)
@@ -99,6 +105,27 @@ class RunConfig(BaseModel):
     evolution: EvolutionSection = Field(default_factory=EvolutionSection)
     fitness: FitnessWeights = Field(default_factory=FitnessWeights)
     emit: EmitSection = Field(default_factory=EmitSection)
+
+    @classmethod
+    def for_track(cls, track: str = "a") -> RunConfig:
+        """Defaults for one track: its SLA, its latency budget and its emit directory.
+
+        The SLA numbers live with the benchmark (``track_*/scoring.py``); this module only turns
+        them into the spec, so ``config`` never has to import ``evolution``.
+        """
+        values = TRACK_B_SLA_VALUES if track == "b" else TRACK_A_SLA_VALUES
+        if track not in ("a", "b"):
+            raise KeyError(f"unknown track '{track}' (have ['a', 'b'])")
+        return cls(
+            run=RunSection(track=track, deadline_ms=8_600 if track == "b" else 30_000),
+            sla=SlaSpec(
+                min_pass_rate=values["min_pass_rate"],
+                max_p95_latency_ms=int(values["max_p95_latency_ms"]),
+                max_cost_usd_per_run=values["max_cost_usd_per_run"],
+                max_schema_violation_rate=values["max_schema_violation_rate"],
+            ),
+            emit=EmitSection(out=f"build/track_{track}"),
+        )
 
     @classmethod
     def load(cls, path: str | Path | None = None) -> RunConfig:
