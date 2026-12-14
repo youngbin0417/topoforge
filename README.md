@@ -18,6 +18,50 @@ Two benchmarks pull in opposite directions, which is the claim the engine has to
 | 병목 | 정확도·근거 | 지연·비용 |
 | 최적 구조(예상) | 깊게: 추출 → 검증 → repair | 얇게: 라우터 → 검색 → 단일 small LLM → 규칙 검증 |
 
+## Architecture
+
+One loop, then one compile step: the track's dataset and SLA decide what a genome is worth, the
+search runs under a budget, and the winner is compiled into a service that does not depend on
+TopoForge at run time.
+
+```mermaid
+flowchart LR
+    SEED["Seeds → IR<br/>typed DAG · 6 node kinds"]
+    MUT["Mutator<br/>S-1..S-7 · R-1..R-4 · C-1"]
+    ASHA["ASHA evaluator<br/>rung 10 → 30 → 100%"]
+    MAP["MAP-Elites<br/>cost × p95 → Pareto"]
+    EMIT["JIT emitter<br/>codegen + 8-step gate"]
+    SVC["Standalone service<br/>topoforge import 없음"]
+
+    SEED --> MUT --> ASHA --> MAP
+    MAP -->|"선택한 genome"| EMIT -->|"8/8 pass"| SVC
+    ASHA -. "실패 트레이스 · selection" .-> MUT
+    EMIT -. "step skip" .-> EVID["emit_verified=false<br/>emission_manifest.json"]
+```
+
+### What the picture leaves out
+
+- **IR is pure.** `src/topoforge/ir/` imports stdlib and pydantic only (an import-linter contract);
+  no I/O, clock, RNG or network. Every mutation returns a child that must pass the same static
+  validation before it is evaluated, so an invalid genome never reaches the evaluator.
+- **Reflective mutation needs evidence.** R-1..R-4 read the failure traces of the best genome's
+  final rung; with no evidence the operator returns `None` instead of guessing. Under `real` the
+  provider may propose the correction, but the operator still enforces its caps and falls back to
+  a fixed sentence.
+- **The budget is spent in rungs, not sweeps.** ASHA runs 10% → 30% → 100% with η=3 on paired
+  subsets, so rivals are always compared on the same items. Only final-rung metrics enter the
+  archive: a genome measured on 10% of the dev set is not comparable with one measured on 100%.
+- **The archive is deterministic.** Cells are integer log-cost × log-latency bins per track (8 × 8
+  by default) and replacement is lexicographic (SLA, fitness, cost, p95, genome hash). The Pareto
+  set is drawn from SLA-satisfying elites, and says `sla_satisfied: false` when none qualifies.
+- **Emission is a compile, not a wrapper.** `emit` generates `build/<track>/service/**` — asyncio
+  executor + FastAPI, no `topoforge` import, no graph framework — then runs the 8-step gate
+  (ruff, ruff-format, mypy --strict, pytest, dependency check, boot + `/healthz`, contract, five
+  real-provider runs). A step that did not run is recorded as `skip`, never as a pass, so
+  `emit_verified` stays `false` without a real run.
+- **Every number carries its `provider_mode`.** `fixture` describes structure only, and
+  `scripts/verify_claims.py` re-checks that mechanically in the reports.
+
 ## Quickstart
 
 `make quickstart` runs the whole thing from a clean clone (AC-3.8):
