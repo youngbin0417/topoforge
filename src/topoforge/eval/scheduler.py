@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from ..benchmarks.common.protocol import Item
 from ..ir import TopologyGenome
 from .metrics import FitnessWeights, Metrics, SlaSpec, ci95, fitness, mean_metrics
+from .results import ItemResult
 from .runner import Evaluator
 
 DEFAULT_RUNGS: tuple[float, ...] = (0.1, 0.3, 1.0)
@@ -40,6 +41,8 @@ class AshaResult:
     rungs: tuple[RungOutcome, ...]
     item_evals: int
     truncated: bool
+    # Failed items of the final rung, per genome: the evidence reflective mutation reads.
+    failures: dict[str, tuple[ItemResult, ...]]
 
     def metrics_for(self, genome_id: str) -> Metrics:
         return self.metrics[genome_id]
@@ -107,6 +110,7 @@ async def run_asha(
     by_id = {genome.genome_id: genome for genome in candidates}
     alive = list(dict.fromkeys(genome.genome_id for genome in candidates))
     metrics: dict[str, Metrics] = {}
+    failures: dict[str, tuple[ItemResult, ...]] = {}
     outcomes: list[RungOutcome] = []
     item_evals = 0
     truncated = False
@@ -125,6 +129,8 @@ async def run_asha(
                 truncated = True
                 break
             metrics[genome_id] = result.metrics
+            if rung == rungs[-1]:
+                failures[genome_id] = tuple(item for item in result.items if not item.passed)
             evaluated.append(genome_id)
             if result.budget_truncated:
                 truncated = True
@@ -175,6 +181,7 @@ async def run_asha(
         rungs=tuple(outcomes),
         item_evals=item_evals,
         truncated=truncated,
+        failures=failures,
     )
 
 

@@ -282,8 +282,17 @@ class TrackA:
 
 TRACK_A = TrackA()
 
+# SPEC §8.1 SLA, as values: the benchmark layer may not import ``eval.metrics``.
+TRACK_A_SLA_VALUES: dict[str, float] = {
+    "min_pass_rate": 0.95,
+    "max_p95_latency_ms": 20_000,
+    "max_cost_usd_per_run": 0.03,
+    "max_schema_violation_rate": 0.005,
+}
+
 __all__ = [
     "TRACK_A",
+    "TRACK_A_SLA_VALUES",
     "TrackA",
     "normalize_name",
     "normalize_period",

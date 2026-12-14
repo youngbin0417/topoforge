@@ -63,7 +63,7 @@ async def test_evolve_writes_a_complete_run_directory(
     assert "provider_mode=fixture" in report
     assert "## 1. 요약" in report
     assert "## 6. 검증하지 못한 것" in report
-    assert "AC-2.4" in report and "AC-2.8" in report
+    assert "AC-3.1" in report and "AC-3.2" in report
 
 
 async def test_the_best_genome_is_not_a_seed_and_keeps_a_seed_baseline(

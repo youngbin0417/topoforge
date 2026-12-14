@@ -13,7 +13,10 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-ProviderMode = Literal["fixture", "replay", "real"]
+# ``simulated`` is a deterministic stand-in model with a modelled error profile. Like
+# ``fixture`` it is never a performance measurement; it exists so a structural experiment has a
+# ranking to look at (scripts/reflective_ablation.py). It is tagged, never quoted.
+ProviderMode = Literal["fixture", "replay", "real", "simulated"]
 LatencySource = Literal["server", "client", "inproc"]
 
 

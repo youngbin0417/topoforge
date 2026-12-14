@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 
 from ..benchmarks.common.protocol import BenchTrack, Item, ItemScore
@@ -24,14 +25,17 @@ from ..runtime.executor import Executor
 from ..runtime.ir_bridge import genome_spec
 from ..runtime.provider import Provider
 from ..runtime.spec import GraphSpec
+from ..runtime.tools import ToolRegistry
 from ..runtime.validate import validate_instance
 from .budget import BudgetGuard
 from .cache import EvalCache
 from .dataset import item_digest, item_payload
 from .metrics import Metrics, ProviderMode, SlaSpec, percentile
-from .results import ItemResult
+from .results import ItemResult, SpanRecord
+from .sandbox import job_for
+from .sandbox import run as run_in_sandbox
 
-_PROVIDER_MODES: tuple[str, ...] = ("fixture", "replay", "real")
+_PROVIDER_MODES: tuple[str, ...] = ("fixture", "replay", "real", "simulated")
 
 
 @dataclass(frozen=True)
@@ -41,6 +45,9 @@ class EvaluationResult:
     items: tuple[ItemResult, ...]
     item_evals: int
     budget_truncated: bool = False
+    # Only filled when ``evaluate(record_outputs=True)``: bench needs the answers themselves to
+    # compute dataset-level labels (Track B's macro-F1), while evolution never keeps them.
+    outputs: tuple[Mapping[str, Any], ...] = ()
 
     def failed_ids(self) -> tuple[str, ...]:
         return tuple(result.item_id for result in self.items if not result.passed)
@@ -120,6 +127,21 @@ def classify_failure(
 # The executor is shared with emitted services; only the spec type crosses this boundary.
 
 
+def classify_for_track(
+    track: BenchTrack,
+    score: ItemScore,
+    item: Item,
+    output: Mapping[str, Any],
+    *,
+    schema_violation: bool,
+) -> str:
+    """Ask the track for its deterministic failure class, else fall back to Track A's rules."""
+    classifier = getattr(track, "failure_class", None)
+    if callable(classifier):
+        return str(classifier(item, score, output, schema_violation=schema_violation))
+    return classify_failure(score, item, output, schema_violation=schema_violation)
+
+
 class Evaluator:
     """Runs one genome over items, in process, with an optional cache and budget guard."""
 
@@ -133,6 +155,9 @@ class Evaluator:
         concurrency: int = 8,
         deadline_ms: int = 30_000,
         guard: BudgetGuard | None = None,
+        tools: ToolRegistry | None = None,
+        sandbox: bool = False,
+        sandbox_root: Path | None = None,
     ) -> None:
         self.provider = provider
         self.track = track
@@ -141,6 +166,15 @@ class Evaluator:
         self.concurrency = max(1, concurrency)
         self.deadline_ms = deadline_ms
         self.guard = guard
+        self.tools = tools
+        self.sandbox = sandbox
+        self.sandbox_root = sandbox_root or Path("runs") / "sandbox"
+        if sandbox and provider.mode not in ("fixture", "simulated"):
+            raise EvalError(
+                "sandbox evaluation needs a serializable provider (fixture or simulated); "
+                f"got '{provider.mode}'"
+            )
+        self._record: dict[str, dict[str, Any]] | None = None
 
     async def evaluate(
         self,
@@ -148,9 +182,11 @@ class Evaluator:
         items: Sequence[Item],
         *,
         repetition: int = 0,
+        record_outputs: bool = False,
     ) -> EvaluationResult:
         mode = _provider_mode(self.provider)
         spec = genome_spec(genome)
+        self._record = {} if record_outputs else None
         results: list[ItemResult] = []
         executed = 0
         truncated = False
@@ -175,12 +211,18 @@ class Evaluator:
                     spent += result.cost_usd
             if self.guard is not None:
                 self.guard.charge(item_evals=ran_count, cost_usd=spent)
+        recorded = self._record
         return EvaluationResult(
             genome_id=genome.genome_id,
             metrics=aggregate(results, provider_mode=mode),
             items=tuple(results),
             item_evals=executed,
             budget_truncated=truncated,
+            outputs=(
+                tuple(recorded.get(item.item_id, {}) for item in items[: len(results)])
+                if recorded is not None
+                else ()
+            ),
         )
 
     async def _one(
@@ -209,10 +251,15 @@ class Evaluator:
 
     async def _run(self, genome: TopologyGenome, spec: GraphSpec, item: Item) -> ItemResult:
         output_spec = primary_output(genome.graph)
-        payload = item_payload(genome.graph, item)
+        payload = item_payload(genome.graph, item, track=self.track.track_id)
+        name = output_spec[0] if output_spec is not None else ""
+        if self.sandbox:
+            return await self._run_sandboxed(genome, spec, item, output_spec, name, payload)
+
         executor = Executor(
             spec,
             provider=self.provider,
+            tools=self.tools,
             model_policy={str(tier): name for tier, name in genome.model_policy.tiers.items()},
             deadline_ms=self.deadline_ms,
         )
@@ -221,48 +268,146 @@ class Evaluator:
                 executor.run(payload), timeout=self.deadline_ms / 1000.0 + 1.0
             )
         except Exception as exc:  # boundary: one item's failure is a row, not a crash
-            return ItemResult(
-                item_id=item.item_id,
-                passed=False,
-                score=0.0,
-                latency_ms=0.0,
-                planner_overhead_ms=0.0,
-                cost_usd=0.0,
-                tokens_in=0,
-                tokens_out=0,
-                schema_violation=False,
-                status="harness_error",
-                failure_class="harness_error",
-                error=type(exc).__name__,
-            )
-        name = output_spec[0] if output_spec is not None else ""
-        value = result.output.get(name)
-        schema_violation = False
-        if output_spec is not None and output_spec[1].kind != "any":
-            schema_violation = not validate_instance(output_spec[1].to_json_schema(), value).ok
-        scored = self.track.score(item, value if isinstance(value, Mapping) else {})
+            return self._harness_error(item, type(exc).__name__)
         llm_ms = sum(span.latency_ms for span in result.trace if span.kind == "llm")
-        return ItemResult(
-            item_id=item.item_id,
-            passed=bool(scored.passed),
-            score=float(scored.score),
+        spans = tuple(
+            SpanRecord(
+                node=span.node,
+                kind=span.kind,
+                status=span.status,
+                latency_ms=span.latency_ms,
+                tokens_in=span.tokens_in,
+                tokens_out=span.tokens_out,
+                cost_usd=span.cost_usd,
+                error=span.error,
+            )
+            for span in result.trace
+        )
+        return self._grade(
+            item,
+            output_spec,
+            result.output.get(name),
             latency_ms=result.metrics.latency_ms,
             planner_overhead_ms=max(0.0, result.metrics.latency_ms - llm_ms),
             cost_usd=result.metrics.cost_usd,
             tokens_in=result.metrics.tokens_in,
             tokens_out=result.metrics.tokens_out,
+            spans=spans,
+        )
+
+    async def _run_sandboxed(
+        self,
+        genome: TopologyGenome,
+        spec: GraphSpec,
+        item: Item,
+        output_spec: tuple[str, TopoType] | None,
+        name: str,
+        payload: Mapping[str, Any],
+    ) -> ItemResult:
+        """One item in a resource-limited child process (SPEC §5.7)."""
+        job = job_for(
+            spec,
+            payload,
+            model_policy={str(tier): value for tier, value in genome.model_policy.tiers.items()},
+            deadline_ms=self.deadline_ms,
+            provider_mode=self.provider.mode,
+            track=self.track.track_id,
+        )
+        root = self.sandbox_root
+        outcome = await asyncio.to_thread(
+            run_in_sandbox,
+            job,
+            sandbox_dir=root / genome.genome_id / item.item_id,
+            timeout_ms=self.deadline_ms + 1_000,
+        )
+        if outcome.status != "ok":
+            return self._harness_error(item, outcome.status, detail=outcome.error)
+        spans = tuple(
+            SpanRecord(
+                node=str(span.get("node", "")),
+                kind=str(span.get("kind", "")),
+                status=str(span.get("status", "")),
+                latency_ms=float(span.get("latency_ms", 0.0)),
+                tokens_in=int(span.get("tokens_in", 0)),
+                tokens_out=int(span.get("tokens_out", 0)),
+                cost_usd=float(span.get("cost_usd", 0.0)),
+                error=None if span.get("error") is None else str(span["error"]),
+            )
+            for span in outcome.spans
+        )
+        llm_ms = sum(span.latency_ms for span in spans if span.kind == "llm")
+        latency = float(outcome.metrics.get("latency_ms", outcome.wall_ms))
+        return self._grade(
+            item,
+            output_spec,
+            outcome.output.get(name),
+            latency_ms=latency,
+            planner_overhead_ms=max(0.0, latency - llm_ms),
+            cost_usd=float(outcome.metrics.get("cost_usd", 0.0)),
+            tokens_in=int(outcome.metrics.get("tokens_in", 0)),
+            tokens_out=int(outcome.metrics.get("tokens_out", 0)),
+            spans=spans,
+        )
+
+    def _harness_error(self, item: Item, error: str, *, detail: str | None = None) -> ItemResult:
+        return ItemResult(
+            item_id=item.item_id,
+            passed=False,
+            score=0.0,
+            latency_ms=0.0,
+            planner_overhead_ms=0.0,
+            cost_usd=0.0,
+            tokens_in=0,
+            tokens_out=0,
+            schema_violation=False,
+            status="harness_error",
+            failure_class="harness_error",
+            error=error if detail is None else f"{error}: {detail}",
+        )
+
+    def _grade(
+        self,
+        item: Item,
+        output_spec: tuple[str, TopoType] | None,
+        value: Any,
+        *,
+        latency_ms: float,
+        planner_overhead_ms: float,
+        cost_usd: float,
+        tokens_in: int,
+        tokens_out: int,
+        spans: tuple[SpanRecord, ...],
+    ) -> ItemResult:
+        """Score one answer and assemble the row, whichever process produced it."""
+        schema_violation = False
+        if output_spec is not None and output_spec[1].kind != "any":
+            schema_violation = not validate_instance(output_spec[1].to_json_schema(), value).ok
+        mapping = value if isinstance(value, Mapping) else {}
+        if self._record is not None:
+            self._record[item.item_id] = dict(mapping)
+        scored = self.track.score(item, mapping)
+        passed = bool(scored.passed)
+        return ItemResult(
+            item_id=item.item_id,
+            passed=passed,
+            score=float(scored.score),
+            latency_ms=latency_ms,
+            planner_overhead_ms=planner_overhead_ms,
+            cost_usd=cost_usd,
+            tokens_in=tokens_in,
+            tokens_out=tokens_out,
             schema_violation=schema_violation,
             status="ok",
             failure_class=(
                 "unclassified"
-                if scored.passed
-                else classify_failure(
-                    scored,
-                    item,
-                    value if isinstance(value, Mapping) else {},
-                    schema_violation=schema_violation,
+                if passed
+                else classify_for_track(
+                    self.track, scored, item, mapping, schema_violation=schema_violation
                 )
             ),
+            # Only failures keep their spans: that is what reflective mutation reads, and a
+            # passing item's trace is dead weight in the cache (SPEC §5.4).
+            spans=() if passed else spans,
         )
 
 
@@ -291,6 +436,7 @@ __all__ = [
     "Evaluator",
     "aggregate",
     "classify_failure",
+    "classify_for_track",
     "item_digest",
     "primary_output",
 ]

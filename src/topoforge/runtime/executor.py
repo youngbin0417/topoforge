@@ -11,8 +11,13 @@ Semantics (SPEC §4.3, §7.3):
   not an exception that hides work.
 * ``router`` — deterministic branch choice from ``Condition`` predicates. No LLM.
 * ``verifier`` — rule evaluation with ``score`` = passed/total and ``ok`` at ``threshold``.
+  ``on_fail="repair"`` makes one bounded repair call with the failing value and the rule
+  messages, then re-evaluates the rules; the repaired value is never trusted unverified.
 * ``fanout`` — broadcast/partition into ``out_i`` ports; branch variants travel with the value.
-* ``join`` — vote/merge/first_ok/quorum with an ``agreement`` ratio.
+* ``join`` — vote/merge/first_ok/quorum with an ``agreement`` ratio. A merge/first_ok join
+  fires as soon as one branch has arrived (the others were skipped by a router or never
+  written), which is what makes ``entry → router → branch → merge`` graphs runnable; a vote
+  or quorum join still needs at least two inputs, because a vote of one is not a vote.
 
 A node whose inputs can never arrive is skipped, not failed. A run fails only when a declared
 graph output cannot be produced, and then the original cause travels with the error.
@@ -26,7 +31,7 @@ import math
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -144,6 +149,17 @@ def evaluate_condition(condition: Condition, payload: Any) -> bool:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _min_join_inputs(node: NodeSpec) -> int:
+    """How many branches a join must see before it can run.
+
+    ``merge``/``first_ok`` are one-of-N combinators: with a router in front, exactly one
+    branch usually arrives and the others are skipped, so waiting for two would skip the join
+    and lose the output. ``vote``/``quorum`` are agreements; running them on one branch would
+    report ``agreement=1.0`` for a poll that never happened.
+    """
+    return 1 if node.mode in ("merge", "first_ok") else 2
 
 
 def _deep_merge(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, Any]:
@@ -293,7 +309,7 @@ class Executor:
                     continue
                 if available == len(node.inputs):
                     continue
-                if node.kind == "join" and available >= 2:
+                if node.kind == "join" and available >= _min_join_inputs(node):
                     continue
                 status[node_id] = "skipped"
                 changed = True
@@ -317,7 +333,7 @@ class Executor:
             elif key not in skipped:
                 return False
         if node.kind == "join":
-            return available >= 2
+            return available >= _min_join_inputs(node)
         return available == len(node.inputs)
 
     async def _run_ready(
@@ -664,6 +680,29 @@ async def _router_handler(context: NodeContext, inputs: dict[str, Any]) -> dict[
 async def _verifier_handler(context: NodeContext, inputs: dict[str, Any]) -> dict[str, Any]:
     node = context.node
     value = inputs.get("in")
+    issues, score = await _score_rules(context, node, value)
+    ok = bool(node.rules) and score >= node.threshold
+    if not ok and node.on_fail == "repair":
+        repaired_ok, candidate = await _repair_once(context, node, value, issues)
+        if repaired_ok:
+            repaired_issues, repaired_score = await _score_rules(context, node, candidate)
+            if repaired_score >= node.threshold:
+                return {
+                    "value": candidate,
+                    "ok": True,
+                    "score": repaired_score,
+                    "issues": [*repaired_issues, "repaired: one bounded repair attempt"],
+                }
+            issues = [*repaired_issues, "repair attempt did not satisfy the rules"]
+            score = repaired_score
+            value = candidate
+    if not ok and node.on_fail == "fallback":
+        issues.append("on_fail=fallback is not implemented; value passed through unmodified")
+    return {"value": value, "ok": ok, "score": score, "issues": issues}
+
+
+async def _score_rules(context: NodeContext, node: NodeSpec, value: Any) -> tuple[list[str], float]:
+    """Run every rule over one value: ``(issues, passed/total)``."""
     issues: list[str] = []
     earned = 0.0
     total = 0
@@ -674,13 +713,56 @@ async def _verifier_handler(context: NodeContext, inputs: dict[str, Any]) -> dic
             earned += 1.0 if partial is None else partial
         else:
             issues.append(f"{rule.rule_id}: {message}")
-    score = earned / total if total else 0.0
-    ok = score >= node.threshold
-    if not ok and node.on_fail != "reject":
-        issues.append(
-            f"on_fail={node.on_fail} is not implemented in Phase 1; value passed through unmodified"
+    return issues, (earned / total if total else 0.0)
+
+
+_REPAIR_SYSTEM = (
+    "You repair a JSON answer that failed validation. Return only the corrected JSON value "
+    "that satisfies the schema. Do not invent values that were not in the answer you were "
+    "given: when a field cannot be recovered from it, omit the field instead of guessing."
+)
+
+
+async def _repair_once(
+    context: NodeContext, node: NodeSpec, value: Any, issues: Sequence[str]
+) -> tuple[bool, Any]:
+    """One bounded repair call for ``on_fail="repair"`` (SPEC §5.4 R-3, Phase 3).
+
+    The verifier holds the failing value and the rule messages, not the upstream document, so
+    the repair pass may only reshape what it was given. That keeps the extra call cheap and
+    keeps a repair from inventing evidence: fields it cannot fix are dropped, and the second
+    rule evaluation still decides the outcome.
+    """
+    provider = context.provider
+    if provider is None:
+        return False, value
+    model = (
+        node.model_override
+        or context.model_policy.get(node.tier)
+        or next(iter(context.model_policy.values()), "")
+    )
+    if not model:
+        return False, value
+    response = await provider.chat(
+        ChatRequest(
+            model=model,
+            system=_REPAIR_SYSTEM,
+            user=json.dumps({"value": value, "issues": issues}, ensure_ascii=False, default=str),
+            response_schema=node.target_type,
+            response_schema_name=f"{node.id}.repair",
         )
-    return {"value": value, "ok": ok, "score": score, "issues": issues}
+    )
+    context.tokens_in += response.tokens_in
+    context.tokens_out += response.tokens_out
+    context.cost_usd += response.cost_usd
+    context.provider_mode = response.provider_mode
+    data = response.data
+    if data is None:
+        try:
+            data = json.loads(response.text)
+        except json.JSONDecodeError:
+            return False, value
+    return True, data
 
 
 async def _apply_rule(

@@ -21,17 +21,26 @@ from pydantic import ValidationError
 
 from ..ir import Diagnostic, Graph, TopologyGenome, TopoType, validate_graph
 from ..ir.genome import Lineage
+from .reflection import ReflectionEvidence
 
 MAX_OPERATORS_KEPT = 16
 
 
 @dataclass(frozen=True)
 class MutationContext:
-    """What an operator may consult besides the genome itself."""
+    """What an operator may consult besides the genome itself.
+
+    ``evidence`` is the previous generation's failure digest and ``reflection_hints`` holds
+    corrections a real provider proposed for a failure class (empty under ``fixture``). An
+    operator with no evidence returns ``None``: a prompt change without a failure behind it is
+    random search, and ``S`` operators already do that (SPEC §5.4).
+    """
 
     tools: Mapping[str, tuple[TopoType, TopoType]] = field(default_factory=dict)
     max_nodes: int = 12
     max_prompt_growth: float = 0.2
+    evidence: ReflectionEvidence | None = None
+    reflection_hints: Mapping[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable

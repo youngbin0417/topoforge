@@ -26,21 +26,25 @@ import pydantic
 
 from .. import __version__
 from ..archive import Archive, Elite, GridSpec, pareto_document, select
-from ..benchmarks.track_a.scoring import TRACK_A
 from ..config import RunConfig
 from ..errors import EvalError
 from ..eval.budget import BudgetGuard
 from ..eval.cache import EvalCache
 from ..eval.dataset import dataset_sha256, load_dataset
-from ..eval.metrics import Metrics, fitness
+from ..eval.metrics import Metrics, SlaSpec, fitness
+from ..eval.results import ItemResult
 from ..eval.runner import Evaluator
 from ..eval.scheduler import run_asha
 from ..ir import TopologyGenome
 from ..mutator import (
     CROSSOVERS,
+    REFLECTIVE_MUTATIONS,
     STRUCTURAL_MUTATIONS,
+    FailureTrace,
     MutationAttempt,
     MutationContext,
+    ReflectionEvidence,
+    TraceSpan,
     apply_crossover,
     apply_operator,
     dedupe,
@@ -50,6 +54,8 @@ from ..mutator import (
 from ..runtime.provider import Provider, provider_from_mode
 from ..seeds import build_seeds
 from .artifacts import GenerationRecord, render_report, write_run
+from .reflection import propose_hints
+from .tracks import TrackSetup, setup_for
 
 
 @dataclass(frozen=True)
@@ -92,6 +98,10 @@ def _git_commit() -> str:
 
 def default_provider(config: RunConfig) -> Provider:
     """Build the provider the config asks for; keys come from ``.env`` only (D-1)."""
+    if config.run.provider_mode == "simulated":
+        from ..eval.simulated import SimulatedTriageProvider
+
+        return SimulatedTriageProvider(seed=config.run.seed)
     return provider_from_mode(
         config.run.provider_mode,
         base_url=os.environ.get("TF_BASE_URL") or None,
@@ -150,7 +160,11 @@ def _breed(
     seen: set[str],
     rejected: list[dict[str, Any]],
 ) -> list[TopologyGenome]:
-    weights = (config.mutation.structural, config.mutation.crossover)
+    weights = (
+        config.mutation.structural,
+        config.mutation.reflective if ctx.evidence is not None else 0.0,
+        config.mutation.crossover,
+    )
     total = sum(weights)
     offspring: list[TopologyGenome] = []
     attempts = 0
@@ -162,16 +176,19 @@ def _breed(
         parent, _ = tournament(
             scored, key=lambda pair: pair[1], k=config.evolution.tournament_k, rng=rng
         )
-        use_crossover = total > 0 and rng.random() * total >= weights[0]
-        if use_crossover and len(population) >= 2:
+        draw = rng.random() * total
+        if draw >= weights[0] + weights[1] and len(population) >= 2:
             other, _ = tournament(
                 scored, key=lambda pair: pair[1], k=config.evolution.tournament_k, rng=rng
             )
             operator = CROSSOVERS[rng.randrange(len(CROSSOVERS))]
             attempt = apply_crossover(operator, parent, other, rng, ctx)
+        elif draw >= weights[0]:
+            reflective = REFLECTIVE_MUTATIONS[rng.randrange(len(REFLECTIVE_MUTATIONS))]
+            attempt = apply_operator(reflective, parent, rng, ctx)
         else:
-            mutation = STRUCTURAL_MUTATIONS[rng.randrange(len(STRUCTURAL_MUTATIONS))]
-            attempt = apply_operator(mutation, parent, rng, ctx)
+            structural = STRUCTURAL_MUTATIONS[rng.randrange(len(STRUCTURAL_MUTATIONS))]
+            attempt = apply_operator(structural, parent, rng, ctx)
         _record_rejection(attempt, rejected)
         if attempt.genome is None:
             continue
@@ -181,6 +198,41 @@ def _breed(
         seen.add(digest)
         offspring.append(attempt.genome)
     return offspring
+
+
+def _evidence(
+    failures: Sequence[ItemResult], *, genome_id: str, limit: int = 80
+) -> ReflectionEvidence:
+    """Turn the final rung's failed item rows into the digest reflective mutation reads."""
+    traces = [
+        FailureTrace(
+            item_id=item.item_id,
+            failure_class=item.failure_class,
+            genome_id=genome_id,
+            spans=tuple(
+                TraceSpan(
+                    node=span.node,
+                    kind=span.kind,
+                    status=span.status,
+                    latency_ms=span.latency_ms,
+                    tokens_in=span.tokens_in,
+                    tokens_out=span.tokens_out,
+                    cost_usd=span.cost_usd,
+                    error=span.error,
+                )
+                for span in item.spans
+            ),
+        )
+        for item in failures[:limit]
+    ]
+    return ReflectionEvidence.from_traces(traces)
+
+
+def _sla_for(config: RunConfig, setup: TrackSetup) -> SlaSpec:
+    """The track's SLA unless the config file overrides it (a bare ``--track b`` uses B's)."""
+    if config.run.track == setup.track_id and config.sla == SlaSpec():
+        return setup.sla
+    return config.sla
 
 
 async def evolve(
@@ -193,8 +245,8 @@ async def evolve(
     write: bool = True,
 ) -> EvolutionResult:
     """Run the loop and (by default) write ``runs/{run_id}/``."""
-    if config.run.track != "a":
-        raise NotImplementedError(f"Phase 2 evolves track 'a' only (asked '{config.run.track}')")
+    setup = setup_for(config.run.track)
+    sla = _sla_for(config, setup)
     moment = _moment()
     identifier = run_id or _run_id(config.run.track, config.run.seed, moment)
     stamp = generated_at or moment.isoformat(timespec="seconds")
@@ -207,16 +259,18 @@ async def evolve(
     )
     evaluator = Evaluator(
         provider=provider,
-        track=TRACK_A,
-        sla=config.sla,
+        track=setup.track,
+        sla=sla,
         cache=EvalCache(seed=config.run.seed),
         concurrency=config.run.concurrency,
         deadline_ms=config.run.deadline_ms,
         guard=guard,
+        tools=setup.registry(),
     )
     ctx = MutationContext(
         max_nodes=config.mutation.max_nodes,
         max_prompt_growth=config.mutation.max_prompt_growth,
+        tools=dict(setup.tool_types),
     )
     rng = random.Random(config.run.seed)
     rejected: list[dict[str, Any]] = []
@@ -240,10 +294,12 @@ async def evolve(
             cost_bins=config.archive.cost_bins,
             latency_bins=config.archive.latency_bins,
         ),
-        sla=config.sla,
+        sla=sla,
         weights=config.fitness,
         track=config.run.track,
     )
+    hints: dict[str, str] = {}
+    reflections: list[dict[str, object]] = []
 
     for generation in range(config.run.generations + 1):
         guard.start_generation()
@@ -270,7 +326,7 @@ async def evolve(
                         cost_bins=config.archive.cost_bins,
                         latency_bins=config.archive.latency_bins,
                     ),
-                    sla=config.sla,
+                    sla=sla,
                     weights=config.fitness,
                     track=config.run.track,
                 )
@@ -282,7 +338,7 @@ async def evolve(
             candidates,
             items,
             evaluator,
-            sla=config.sla,
+            sla=sla,
             weights=config.fitness,
             rungs=config.asha.rungs,
             eta=config.asha.eta,
@@ -303,7 +359,7 @@ async def evolve(
             archive.insert(genome, metrics_by_id[genome_id], generation)
 
         scored = [
-            (genome, fitness(metrics_by_id[genome.genome_id], config.sla, config.fitness))
+            (genome, fitness(metrics_by_id[genome.genome_id], sla, config.fitness))
             for genome in candidates
             if genome.genome_id in metrics_by_id
         ]
@@ -312,7 +368,7 @@ async def evolve(
         # Only the final-rung survivors are comparable: everyone else was measured on a subset.
         by_id = {genome.genome_id: genome for genome in candidates}
         finalists = [
-            (by_id[genome_id], fitness(metrics_by_id[genome_id], config.sla, config.fitness))
+            (by_id[genome_id], fitness(metrics_by_id[genome_id], sla, config.fitness))
             for genome_id in result.survivors
             if genome_id in by_id and genome_id in metrics_by_id
         ]
@@ -350,10 +406,28 @@ async def evolve(
         # Parents are drawn from the selected population, not from everything that was evaluated:
         # otherwise a genome that lost its rung still gets to reproduce.
         pool = [
-            (genome, fitness(metrics_by_id[genome.genome_id], config.sla, config.fitness))
+            (genome, fitness(metrics_by_id[genome.genome_id], sla, config.fitness))
             for genome in population
             if genome.genome_id in metrics_by_id
         ]
+        # Evidence for the next generation's reflective operators: the best genome's failures on
+        # the full rung, plus (in real mode) one provider-proposed correction per class.
+        evidence = _evidence(
+            result.failures.get(best_genome.genome_id, ()), genome_id=best_genome.genome_id
+        )
+        if provider.mode == "real" and not evidence.is_empty():
+            proposed, accepted = await propose_hints(provider, evidence, best_genome)
+            if accepted:
+                hints.update(proposed)
+                reflections.extend(hint.as_dict() for hint in accepted)
+                guard.charge(cost_usd=sum(hint.cost_usd for hint in accepted))
+        ctx = MutationContext(
+            max_nodes=config.mutation.max_nodes,
+            max_prompt_growth=config.mutation.max_prompt_growth,
+            tools=dict(setup.tool_types),
+            evidence=None if evidence.is_empty() else evidence,
+            reflection_hints=dict(hints),
+        )
         offspring = _breed(
             population,
             pool,
@@ -367,25 +441,30 @@ async def evolve(
             break
         population = offspring
 
-    best_elite = _choose_best(archive, config)
+    best_elite = _choose_best(archive, config, sla=sla)
     if best_elite is None:
         raise EvalError("archive stayed empty; nothing to report")
     best_metrics = best_elite.metrics
     pareto = pareto_document(
         archive.elites(),
-        sla=config.sla,
+        sla=sla,
         weights=config.fitness,
         track=config.run.track,
         generated_at=stamp,
     )
     notes = [
         (
-            "샌드박스 격리(별도 프로세스 + rlimit, SPEC §5.7)는 Phase 3 범위다: "
-            "평가는 in-process로 실행됐다."
+            f"평가는 {'샌드박스 서브프로세스' if config.run.sandbox else 'in-process'}로 실행됐다"
+            " (SPEC §5.7). 실 제공자 egress 프록시는 아직 없다."
         ),
         (
-            "AC-2.4·AC-2.8은 실 제공자 실행([T2])이 필요하다. "
-            "이 실행의 pass_rate는 성능 주장이 아니다."
+            f"AC-3.1·AC-3.2는 실 제공자 실행([T2])이 필요하다. track={config.run.track}의 "
+            "이 pass_rate는 성능 주장이 아니다."
+        ),
+        (
+            "반성 변이 근거는 마지막 rung의 실패 항목에서 나온다 "
+            f"(최선 게놈 계보의 R 연산 "
+            f"{sum(1 for op in best_elite.genome.lineage.operators if op.startswith('R-'))}개)."
         ),
     ]
     if provider.mode != "real":
@@ -414,6 +493,8 @@ async def evolve(
         "item_evals": guard.item_evals,
         "archive": {"coverage": archive.coverage(), "capacity": archive.capacity()},
         "pareto_front": len(pareto["front"]),
+        "sla": sla.model_dump(mode="json"),
+        "reflections": reflections,
         "config": config.model_dump(mode="json"),
         "notes": notes,
     }
@@ -435,6 +516,7 @@ async def evolve(
         pareto_document=pareto,
         budget=guard.as_dict(),
         notes=notes,
+        reflections=reflections,
     )
     run_dir = Path(out_root) / identifier
     if write:
@@ -463,11 +545,11 @@ async def evolve(
     )
 
 
-def _choose_best(archive: Archive, config: RunConfig) -> Elite | None:
+def _choose_best(archive: Archive, config: RunConfig, *, sla: SlaSpec) -> Elite | None:
     elites = archive.elites()
     if not elites:
         return None
-    return select(elites, config.emit.objective, sla=config.sla, weights=config.fitness)
+    return select(elites, config.emit.objective, sla=sla, weights=config.fitness)
 
 
 def run_evolve(config: RunConfig, **kwargs: Any) -> EvolutionResult:

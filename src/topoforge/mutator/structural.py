@@ -11,10 +11,10 @@ runtime can actually honour today:
 * ``S-3.prune`` — drop a redundant verifier in a chain, or a node that reaches no output.
 * ``S-4.tier_swap`` — move one LLM node one rung up or down the model ladder.
 
-``S-5.early_exit`` and ``S-7.decompose`` need a branch-merge node that the executor does not
-have yet (a join cannot start when one of its branches was skipped), and ``S-6.add_retrieval``
-needs the tool registry wired into evaluation. Shipping them now would produce graphs that
-validate but silently change meaning, so they stay out of Phase 2 (see docs/plan).
+``S-5.early_exit`` and ``S-7.decompose`` arrived in Phase 3, once the executor could merge a
+router's branches (a merge join now fires on one arriving branch). ``S-6.add_retrieval`` needs
+the benchmark's retrieval tool in the evaluation registry; it ships with Track B's runbook
+search and stays a reflective operator (R-4) rather than a blind structural one.
 """
 
 from __future__ import annotations
@@ -25,18 +25,22 @@ from typing import ClassVar
 from pydantic import ValidationError
 
 from ..ir import (
+    Branch,
+    Condition,
     Edge,
     FanOutNode,
     Graph,
     JoinNode,
     LLMNode,
     PortRef,
+    RouterNode,
     TopologyGenome,
+    TopoType,
     Variant,
     VerifierNode,
     VerifierRule,
 )
-from ..ir.types import ANY
+from ..ir.types import ANY, STRING
 from .base import MutationContext, fresh_id, rebuild, stamp
 
 
@@ -311,6 +315,241 @@ class TierSwap:
         return stamp(_child(genome, out), f"{self.name}:{node.id}:{shifted.tier}")
 
 
+class EarlyExit:
+    """S-5: a deterministic router before the model, with a cheap and a full path.
+
+    The router decides on the *rendered input* itself (``field=""`` resolves to the payload),
+    so no domain field is assumed: short inputs take the model one rung down the ladder and long
+    ones take the full model. Both branches converge on a merge join. The predicate is a
+    decidable length test, not a model judgement — a router never calls an LLM (SPEC §4.3).
+    """
+
+    name = "S-5.early_exit"
+    LADDER: ClassVar[tuple[str, ...]] = ("nano", "small", "medium", "large")
+    # Inputs up to this many characters are "short": the cheap branch answers them.
+    SHORT_INPUT_CHARS: ClassVar[int] = 6_000
+
+    def __call__(
+        self, genome: TopologyGenome, rng: random.Random, ctx: MutationContext
+    ) -> TopologyGenome | None:
+        graph = genome.graph
+        model = graph.nodes.get(graph.entry)
+        if not isinstance(model, LLMNode) or model.output_schema is None:
+            return None
+        if list(model.inputs) != ["context"] or model.inputs["context"].kind != "string":
+            return None
+        index = self.LADDER.index(model.tier)
+        if index < 2:  # medium/large only: the cheap branch must actually be cheaper
+            return None
+        consumers = [
+            edge for edge in graph.edges if edge.src.node == model.id and edge.src.port == "data"
+        ]
+        if len(consumers) != 1 or consumers[0].loop_back:
+            return None
+        if any(edge.dst.node == model.id for edge in graph.edges):
+            return None
+
+        cheap_id = fresh_id(graph, f"{model.id}_cheap")
+        router_id = fresh_id(graph, "route")
+        merge_id = fresh_id(graph, f"{model.id}_merge")
+        schema = model.output_schema
+        cheap = model.model_copy(
+            update={
+                "id": cheap_id,
+                "label": f"{model.label or model.id} (short input)",
+                "tier": self.LADDER[index - 1],
+            }
+        )
+        router = RouterNode(
+            id=router_id,
+            label="Short input?",
+            timeout_ms=100,
+            payload_type=STRING,
+            inputs={"in": STRING},
+            branches=(
+                Branch(
+                    branch_id="short",
+                    when=Condition(
+                        field="", op="matches", value=rf"\A[\s\S]{{0,{self.SHORT_INPUT_CHARS}}}\Z"
+                    ),
+                ),
+                Branch(branch_id="full", when=Condition(field="", op="exists")),
+            ),
+            default_branch="full",
+        )
+        merge = JoinNode(
+            id=merge_id,
+            label="Merge early exit",
+            arity=2,
+            mode="merge",
+            timeout_ms=2_000,
+            inputs={"in_0": schema, "in_1": schema},
+        )
+        edges: list[Edge] = [
+            Edge(
+                src=PortRef(node=router_id, port="value"),
+                dst=PortRef(node=model.id, port="context"),
+                when="full",
+            ),
+            Edge(
+                src=PortRef(node=router_id, port="value"),
+                dst=PortRef(node=cheap_id, port="context"),
+                when="short",
+            ),
+            Edge(src=PortRef(node=model.id, port="data"), dst=PortRef(node=merge_id, port="in_0")),
+            Edge(src=PortRef(node=cheap_id, port="data"), dst=PortRef(node=merge_id, port="in_1")),
+            Edge(src=PortRef(node=merge_id, port="out"), dst=consumers[0].dst),
+        ]
+        nodes: dict[str, object] = {
+            **graph.nodes,
+            cheap_id: cheap,
+            router_id: router,
+            merge_id: merge,
+        }
+        out = rebuild(graph, nodes=nodes, edges=tuple(edges), entry=router_id)
+        return stamp(_child(genome, out), f"{self.name}:{router_id}:{cheap.tier}")
+
+
+class Decompose:
+    """S-7: split one multi-field extraction into two nodes and merge the results.
+
+    The split is by the schema's own field list, so it is deterministic and the two halves are
+    disjoint: a deep merge of the two answers reconstructs the object the consumer expected.
+    The merged value reaches a consumer whose port is ``any`` (the verifier of the pipeline)
+    because half-schemas are not assignable to the full schema; the verifier then judges the
+    merged object against the whole schema.
+    """
+
+    name = "S-7.decompose"
+    MIN_FIELDS: ClassVar[int] = 3
+    SPLIT_HINT: ClassVar[str] = "\nExtract only these fields: {fields}. Return JSON with only them."
+
+    def __call__(
+        self, genome: TopologyGenome, rng: random.Random, ctx: MutationContext
+    ) -> TopologyGenome | None:
+        graph = genome.graph
+        choices: list[tuple[LLMNode, Edge, dict[str, TopoType]]] = []
+        for node in graph.nodes.values():
+            if not isinstance(node, LLMNode) or node.output_schema is None:
+                continue
+            schema = node.output_schema
+            if schema.kind != "object" or len(schema.fields) < self.MIN_FIELDS:
+                continue
+            consumers = [
+                edge for edge in graph.edges if edge.src.node == node.id and edge.src.port == "data"
+            ]
+            if len(consumers) != 1:
+                continue
+            target = graph.nodes.get(consumers[0].dst.node)
+            if target is None or target.inputs.get(consumers[0].dst.port) is None:
+                continue
+            if target.inputs[consumers[0].dst.port].kind != "any":
+                continue
+            choices.append((node, consumers[0], schema.fields))
+        if not choices:
+            return None
+        node, consumer, fields = choices[rng.randrange(len(choices))]
+        whole = node.output_schema
+        if whole is None:  # pragma: no cover - filtered above; keeps the type narrow
+            return None
+        names = sorted(fields)
+        cut = max(1, len(names) // 2)
+        groups = (names[:cut], names[cut:])
+        if not all(groups):
+            return None
+
+        inbound = [edge for edge in graph.edges if edge.dst.node == node.id and not edge.loop_back]
+        if len(inbound) > 1:
+            return None
+        if any(edge.src.node == node.id for edge in graph.edges if edge.loop_back):
+            return None
+        is_entry = graph.entry == node.id
+        if is_entry and len(node.inputs) != 1:
+            # Two entry nodes cannot exist: an entry's ports are bound from the request, so a
+            # split entry needs one broadcast node in front of both halves.
+            return None
+
+        half_ids = (fresh_id(graph, f"{node.id}_a"), fresh_id(graph, f"{node.id}_b"))
+        merge_id = fresh_id(graph, f"{node.id}_merge")
+        nodes: dict[str, object] = {
+            key: value for key, value in graph.nodes.items() if key != node.id
+        }
+        edges: list[Edge] = [
+            edge for edge in graph.edges if edge is not consumer and edge not in inbound
+        ]
+        entry = graph.entry
+        if is_entry:
+            port = next(iter(node.inputs))
+            fan_id = fresh_id(graph, "split")
+            nodes[fan_id] = FanOutNode(
+                id=fan_id,
+                label="Split fields",
+                branches=2,
+                strategy="broadcast",
+                timeout_ms=100,
+                inputs={"in": node.inputs[port]},
+            )
+            entry = fan_id
+        for index, (half_id, group) in enumerate(zip(half_ids, groups, strict=True)):
+            hint = self.SPLIT_HINT.format(fields=", ".join(group))
+            prompt = node.system_prompt
+            # The half schema already constrains the answer; the hint is a bonus that is kept
+            # only when it fits the prompt-growth budget (SPEC §5.3 `max_prompt_growth`).
+            if len(prompt) + len(hint) <= len(node.system_prompt) * (1 + ctx.max_prompt_growth):
+                prompt = f"{prompt}{hint}"
+            half_schema = TopoType(
+                kind="object",
+                fields={name: fields[name] for name in group},
+                required=tuple(name for name in whole.required if name in group),
+                open=whole.open,
+            )
+            half = node.model_copy(
+                update={
+                    "id": half_id,
+                    "label": f"{node.label or node.id} ({group[0]}..)",
+                    "system_prompt": prompt,
+                    "output_schema": half_schema,
+                    "max_output_tokens": max(256, node.max_output_tokens // 2),
+                }
+            )
+            nodes[half_id] = half
+            if is_entry:
+                edges.append(
+                    Edge(
+                        src=PortRef(node=entry, port=f"out_{index}"),
+                        dst=PortRef(node=half_id, port=next(iter(node.inputs))),
+                    )
+                )
+                continue
+            for source in inbound:
+                edges.append(
+                    Edge(
+                        src=source.src,
+                        dst=PortRef(node=half_id, port=source.dst.port),
+                        when=source.when,
+                    )
+                )
+        merge = JoinNode(
+            id=merge_id,
+            label="Merge fields",
+            arity=2,
+            mode="merge",
+            timeout_ms=1_000,
+            inputs={f"in_{index}": ANY for index in range(2)},
+        )
+        nodes[merge_id] = merge
+        for index, half_id in enumerate(half_ids):
+            edges.append(
+                Edge(
+                    src=PortRef(node=half_id, port="data"),
+                    dst=PortRef(node=merge_id, port=f"in_{index}"),
+                )
+            )
+        edges.append(Edge(src=PortRef(node=merge_id, port="out"), dst=consumer.dst))
+        out = rebuild(graph, nodes=nodes, edges=tuple(edges), entry=entry)
+        return stamp(_child(genome, out), f"{self.name}:{node.id}->{merge_id}")
+
+
 def _ancestors_of_outputs(graph: Graph) -> set[str]:
     needed: set[str] = {ref.node for ref in graph.outputs.values()}
     changed = True
@@ -323,16 +562,20 @@ def _ancestors_of_outputs(graph: Graph) -> set[str]:
     return needed
 
 
-STRUCTURAL_MUTATIONS: tuple[InsertVerifier, Parallelize, Prune, TierSwap] = (
+STRUCTURAL_MUTATIONS: tuple[InsertVerifier, Parallelize, Prune, TierSwap, EarlyExit, Decompose] = (
     InsertVerifier(),
     Parallelize(),
     Prune(),
     TierSwap(),
+    EarlyExit(),
+    Decompose(),
 )
 
 
 __all__ = [
     "STRUCTURAL_MUTATIONS",
+    "Decompose",
+    "EarlyExit",
     "InsertVerifier",
     "Parallelize",
     "Prune",

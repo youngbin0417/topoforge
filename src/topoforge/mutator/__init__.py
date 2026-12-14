@@ -13,28 +13,48 @@ from .base import (
     stamp,
 )
 from .crossover import CROSSOVERS, Cluster, SubtreeSwap, clusters
+from .reflection import FAILURE_CLASSES as REFLECTION_CLASSES
+from .reflection import FailureTrace, ReflectionEvidence, TraceSpan
+from .reflective import (
+    REFLECTIVE_MUTATIONS,
+    ContextAugment,
+    PromptPatch,
+    SchemaRepair,
+    StructureRepair,
+    scored_llm,
+)
 from .selection import dedupe, elitism, tournament
 from .structural import STRUCTURAL_MUTATIONS, InsertVerifier, Parallelize, Prune, TierSwap
 
 __all__ = [
     "CROSSOVERS",
+    "REFLECTION_CLASSES",
+    "REFLECTIVE_MUTATIONS",
     "STRUCTURAL_MUTATIONS",
     "Cluster",
+    "ContextAugment",
     "Crossover",
+    "FailureTrace",
     "InsertVerifier",
     "Mutation",
     "MutationAttempt",
     "MutationContext",
     "Parallelize",
+    "PromptPatch",
     "Prune",
+    "ReflectionEvidence",
+    "SchemaRepair",
+    "StructureRepair",
     "SubtreeSwap",
     "TierSwap",
+    "TraceSpan",
     "apply_crossover",
     "apply_operator",
     "clusters",
     "dedupe",
     "elitism",
     "fresh_id",
+    "scored_llm",
     "stamp",
     "tournament",
 ]

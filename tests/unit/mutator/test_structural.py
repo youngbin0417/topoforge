@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 
+from topoforge.benchmarks.track_a.schema import LOAN_EXTRACTION as TRACK_A_LOAN
 from topoforge.ir import Diagnostic, LLMNode, TopologyGenome, validate_graph
 from topoforge.mutator import (
     STRUCTURAL_MUTATIONS,
@@ -14,7 +15,7 @@ from topoforge.mutator import (
     TierSwap,
     apply_operator,
 )
-from topoforge.seeds import seed_naive, seed_parallel, seed_verified
+from topoforge.seeds import build_seeds, seed_naive, seed_parallel, seed_verified
 
 
 def _errors(genome: TopologyGenome) -> list[Diagnostic]:
@@ -167,3 +168,71 @@ def test_the_invariance_gate_rejects_a_candidate_over_max_nodes() -> None:
     )
     assert attempt.genome is None
     assert attempt.reason == "max_nodes"
+
+
+# --- Phase 3: branch merge, S-5 and S-7 --------------------------------------------------------
+
+
+def test_early_exit_splits_short_and_long_inputs_through_a_merge_join() -> None:
+    from topoforge.mutator.structural import EarlyExit
+
+    genome = seed_verified()
+    mutated = EarlyExit()(genome, random.Random(0), MutationContext())
+    assert mutated is not None
+    graph = mutated.graph
+    assert graph.entry == "route"
+    router = graph.nodes["route"]
+    assert router.kind == "router"
+    assert [branch.branch_id for branch in router.branches] == ["short", "full"]  # type: ignore[union-attr]
+    cheap = graph.nodes["extract_cheap"]
+    assert cheap.tier == "small"  # type: ignore[union-attr]
+    assert graph.nodes["extract"].tier == "medium"  # type: ignore[union-attr]
+    merge = graph.nodes["extract_merge"]
+    assert merge.kind == "join" and merge.mode == "merge"  # type: ignore[union-attr]
+    assert mutated.lineage.operators[-1] == "S-5.early_exit:route:small"
+    assert [d for d in validate_graph(graph) if d.severity == "error"] == []
+
+
+def test_early_exit_needs_a_medium_or_larger_entry_model() -> None:
+    from topoforge.mutator.structural import EarlyExit
+
+    assert EarlyExit()(seed_naive(), random.Random(0), MutationContext()) is None
+    for track in ("b",):
+        for genome in build_seeds(track):
+            node = genome.graph.nodes[genome.graph.entry]
+            if getattr(node, "tier", None) in ("medium", "large"):
+                continue
+            assert EarlyExit()(genome, random.Random(0), MutationContext()) is None
+
+
+def test_decompose_splits_the_fields_into_two_nodes_and_a_merge() -> None:
+    from topoforge.mutator.structural import Decompose
+
+    mutated = Decompose()(seed_verified(), random.Random(2), MutationContext())
+    assert mutated is not None
+    graph = mutated.graph
+    assert graph.entry == "split"
+    assert graph.nodes["split"].kind == "fanout"  # type: ignore[union-attr]
+    halves = [graph.nodes[node_id] for node_id in ("extract_a", "extract_b")]
+    fields_a = set(halves[0].output_schema.fields)  # type: ignore[union-attr]
+    fields_b = set(halves[1].output_schema.fields)  # type: ignore[union-attr]
+    assert fields_a and fields_b and not fields_a & fields_b
+    assert mutated.lineage.operators[-1] == "S-7.decompose:extract->extract_merge"
+    assert [d for d in validate_graph(graph) if d.severity == "error"] == []
+
+
+def test_decompose_needs_a_consumer_that_accepts_any() -> None:
+    from topoforge.mutator.structural import Decompose
+
+    genome = seed_verified()
+    # A verifier with a narrower input type is not a legal merge target (half schemas are not
+    # assignable to the full schema), so the operator declines instead of widening silently.
+    check = genome.graph.nodes["check"]
+    narrowed = check.model_copy(update={"inputs": {"in": TRACK_A_LOAN}})
+    graph = genome.graph.model_copy(
+        update={"nodes": {"extract": genome.graph.nodes["extract"], "check": narrowed}}
+    )
+    assert (
+        Decompose()(genome.model_copy(update={"graph": graph}), random.Random(2), MutationContext())
+        is None
+    )

@@ -111,6 +111,7 @@ def render_report(
     pareto_document: Mapping[str, Any],
     budget: Mapping[str, Any],
     notes: Sequence[str] = (),
+    reflections: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """The run's ``report.md``: what was measured, with what conditions, and what was not."""
     front = pareto_document.get("front", [])
@@ -200,6 +201,25 @@ def render_report(
         lines.extend(f"- {note}" for note in notes)
     else:
         lines.append("- 없음")
+    lines.extend(["", "## 7. 반성 변이 근거", ""])
+    if reflections:
+        lines.extend(
+            [
+                "| failure_class | correction | items | model | tokens in/out | cost |",
+                "|---|---|---|---|---|---|",
+            ]
+        )
+        for hint in reflections:
+            lines.append(
+                f"| `{hint.get('failure_class')}` | {hint.get('correction')} "
+                f"| {hint.get('items')} |"
+                f" `{hint.get('model')}` | {hint.get('tokens_in')}/{hint.get('tokens_out')} |"
+                f" ${hint.get('cost_usd')} |"
+            )
+    else:
+        lines.append(
+            "- 제공자 기반 반성 힌트 없음 (`provider_mode=fixture`: R 연산은 고정 문장을 쓴다)."
+        )
     lines.append("")
     return "\n".join(lines)
 
