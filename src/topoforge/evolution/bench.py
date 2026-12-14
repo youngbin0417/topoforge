@@ -1,7 +1,8 @@
 """``topoforge bench`` — measure genomes on a split and write the evidence report (SPEC §9.2).
 
-The bench command is the only place allowed to read ``heldout`` (SPEC §8.0), and it is the only
-place a *report* is built, so the report can be strict about what it claims:
+The bench command is the only place allowed to read ``heldout`` (SPEC §8.0). It builds the
+per-split report (``compare_report`` builds the two-run one), so the report can be strict about
+what it claims:
 
 * every number carries ``provider_mode`` and ``n_items``;
 * §1 (요약) contains no number at all unless the run was ``real`` — under ``fixture``/``simulated``
