@@ -4,19 +4,29 @@ TopoForge takes a customer's evaluation dataset and SLA constraints and searches
 workflow DAG, then emits the chosen topology as a **standalone `asyncio` + FastAPI service** —
 no LangGraph, no LangChain, no runtime library to learn.
 
-Phase 1 delivers the vertical slice that makes that claim concrete:
-
 ```text
 TopologyGenome (typed DAG)  →  asyncio executor  →  emit  →  bootable FastAPI service
+seeds → mutate (S-1..S-7, R-1..R-4, C-1) → ASHA rungs → MAP-Elites (cost × latency) → pareto.json
 ```
 
-Phase 2 puts the search on top of it:
+Two benchmarks pull in opposite directions, which is the claim the engine has to earn:
 
-```text
-seeds → mutate (S-1..S-4, C-1) → ASHA rungs 0.1/0.3/1.0 → MAP-Elites (cost x latency) → pareto.json
-```
+| | Track A — 금융/컴플라이언스 추출 | Track B — 실시간 장애 트리아지 |
+|---|---|---|
+| 컨텍스트 | 20k~60k 토큰 | 2k~4k 토큰 |
+| 지연 예산 | 20 s | 3 s (p95, 순차) |
+| 병목 | 정확도·근거 | 지연·비용 |
+| 최적 구조(예상) | 깊게: 추출 → 검증 → repair | 얇게: 라우터 → 검색 → 단일 small LLM → 규칙 검증 |
 
 ## Quickstart
+
+`make quickstart` runs the whole thing from a clean clone (AC-3.8):
+
+```bash
+make quickstart
+```
+
+or step by step:
 
 ```bash
 uv sync
@@ -38,6 +48,7 @@ curl -s -X POST localhost:8000/v1/run \
 ```bash
 make check      # ruff + format + import contracts + no-framework check + mypy + pytest
 make gate       # emit + 8-step gate (step 8 needs TF_ALLOW_REAL=1 and TF_API_KEY)
+make docker-check   # build the emitted image, assert its healthcheck and /v1/run (needs Docker)
 ```
 
 Evolve and read the archive (`fixture` provider by default — no spend, no accuracy claim):
@@ -46,6 +57,15 @@ Evolve and read the archive (`fixture` provider by default — no spend, no accu
 uv run topoforge evolve --generations 20 --out runs
 uv run topoforge archive ls <run_id>     # MAP-Elites grid
 uv run topoforge pareto <run_id>         # non-dominated set, with provider_mode on every row
+
+# Track B: the SLA (p95 ≤ 3 s, $0.002/run) and the 12-cause enum come from the track
+uv run topoforge evolve --track b --generations 20 --out runs
+
+# Measure on heldout (the only command allowed to read that split) and write bench/
+uv run topoforge bench --track b --split heldout --run <run_id>
+uv run topoforge bench-compare runs/<a_run> runs/<b_run>   # §8.3 structure comparison
+uv run python scripts/verify_claims.py                     # every number needs its provider_mode
+uv run python scripts/reflective_ablation.py --seeds 5      # R-1..R-4 on vs off
 ```
 
 ## What is where
@@ -54,14 +74,15 @@ uv run topoforge pareto <run_id>         # non-dominated set, with provider_mode
 |---|---|
 | `src/topoforge/ir/` | `TopoType` lattice, six node kinds, graph, genome, static validation, pydantic/JSON-schema generation |
 | `src/topoforge/runtime/` | framework-free executor, provider adapters, tracing, cost, FastAPI factory — **copied into emitted services** |
-| `src/topoforge/emitter/` | code generation, emit gate, emission manifest, `EVAL_REPORT.md` |
-| `src/topoforge/mutator/` | structural mutation (S-1..S-4), subtree crossover (C-1), selection; validates every child |
-| `src/topoforge/eval/` | dataset adapter, in-process runner, metrics, result cache, budget guard, ASHA scheduler |
-| `src/topoforge/archive/` | MAP-Elites grid (log cost x latency bins) and Pareto extraction |
-| `src/topoforge/evolution/` | the generation loop and its artifacts (`runs/{run_id}/`) |
+| `src/topoforge/emitter/` | code generation, emit gate (8 steps), emission manifest, `EVAL_REPORT.md` |
+| `src/topoforge/mutator/` | structural (S-1..S-7), reflective (R-1..R-4), crossover (C-1), selection; validates every child |
+| `src/topoforge/eval/` | dataset adapter, in-process or sandboxed runner, metrics, cache, budget guard, ASHA scheduler |
+| `src/topoforge/archive/` | MAP-Elites grid (log cost × latency bins) and Pareto extraction |
+| `src/topoforge/evolution/` | generation loop, per-track wiring, `bench`, artifacts (`runs/{run_id}/`) |
 | `src/topoforge/config.py` | `topoforge.toml` loader; defaults are `provider_mode="fixture"` |
 | `src/topoforge/benchmarks/track_a/` | Track A schema, synthetic golden + dev sets and the pure field-level scorer |
-| `src/topoforge/cli.py` | `validate` / `evolve` / `archive ls` / `pareto` / `emit` / `serve` / `version` |
+| `src/topoforge/benchmarks/track_b/` | incident schema (12 causes), synthetic generator, 12k runbook corpus + BM25 tool, scorer, simulated stand-in |
+| `src/topoforge/cli.py` | `validate` / `evolve` / `archive ls` / `pareto` / `bench` / `bench-compare` / `emit` / `serve` / `version` |
 | `seeds/track_a/` | hand-written `seed:verified` genome (synthetic, no customer data) |
 | `tests/` | unit, integration (IR → runtime → emit → run), conformance (emitted contract) |
 
@@ -71,6 +92,10 @@ One provider adapter covers OpenAI, vLLM, Ollama and in-house gateways: set `TF_
 `TF_API_KEY` (and `TF_PROVIDER_MODE=real`). Keys live only in `.env`, never in code, logs, or
 artifacts; `manifest` records `api_key_present`, never the key.
 
+`--provider-mode` has four values: `fixture` (schema-only answers), `simulated` (a deterministic
+triage stand-in with a modelled defect rate, for structure experiments), `replay` (recorded
+answers) and `real`. Only `real` may be quoted as accuracy, latency or cost.
+
 ## Evidence, not adjectives
 
 Every claim about behaviour comes with a file: `artifacts/emission_manifest.json` records each
@@ -78,12 +103,14 @@ gate step and its log, and `EVAL_REPORT.md` labels every number with its `provid
 `fixture` results describe **structure**; they are never reported as accuracy, latency or cost.
 Without a real-provider run (`TF_ALLOW_REAL=1`, `TF_API_KEY`), `emit_verified` stays `false`.
 
-The same rule governs evolution: `runs/{run_id}/report.md`, `pareto.json` and `manifest.json`
-carry `provider_mode` and `n_items` next to every number, and a run that stops on budget keeps its
-results with `budget_truncated: true` instead of pretending to have finished.
+The same rule governs evolution and bench: `runs/{run_id}/report.md`, `pareto.json`,
+`bench/bench-*/report.md` and `manifest.json` carry `provider_mode` and `n_items` next to every
+number, `scripts/verify_claims.py` re-checks that mechanically, and a run that stops on budget
+keeps its results with `budget_truncated: true` instead of pretending to have finished.
 
 ## Status
 
-Phase 1 (IR, runtime, emitter, Track A scorer, CLI, gate) is implemented. Phase 2 (mutation, ASHA, archive) and
-Phase 3 (reflective mutation, Track B, Docker hardening) follow `SPEC.md` §12.
-See `docs/phase1-runtime-emitter-verification.md` for the verification record.
+Phase 1 (IR, runtime, emitter, Track A scorer, CLI, gate), Phase 2 (structural mutation, ASHA,
+archive) and Phase 3 (reflective mutation, Track B, branch merge, bench, sandbox) are implemented;
+Track A/B real-provider numbers stay `[T2]` until they are measured with a real key. See
+`docs/phase3-verification.md` for the current record, including what is **not** verified.

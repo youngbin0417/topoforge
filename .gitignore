@@ -24,6 +24,7 @@ htmlcov/
 
 # --- Run artifacts (never committed) ---
 runs/
+bench/
 !runs/.gitkeep
 *.jsonl.tmp
 
