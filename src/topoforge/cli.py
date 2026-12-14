@@ -11,7 +11,7 @@ import json
 import subprocess
 import sys
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import typer
 
@@ -21,8 +21,10 @@ from .emitter import emit
 from .errors import CompileError, EmitError, TopoForgeError
 from .evolution import EvolutionResult
 from .evolution import evolve as evolve_run
-from .evolution.bench import bench, compare_runs
+from .evolution.bench import bench
+from .evolution.compare_report import compare_runs
 from .evolution.engine import default_provider
+from .evolution.pareto_chart import Axis
 from .evolution.tracks import setup_for
 from .ir import Diagnostic, TopologyGenome, validate_graph
 from .ir.types import ANY
@@ -388,16 +390,46 @@ def bench_command(
 def bench_compare(
     run_a: Annotated[Path, typer.Argument(help="Track A run directory")],
     run_b: Annotated[Path, typer.Argument(help="Track B run directory")],
-    out: Annotated[Path, typer.Option("--out", help="Output root")] = Path("bench"),
+    out: Annotated[
+        Path,
+        typer.Option("--out", help="Output root (the default report directory is {out}/compare)"),
+    ] = Path("bench"),
+    report_dir: Annotated[
+        Path | None, typer.Option("--report-dir", help="Where report.md and pareto.svg go")
+    ] = None,
+    x_axis: Annotated[
+        str, typer.Option("--x-axis", help="Pareto chart x axis: cost | latency")
+    ] = "cost",
     as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
 ) -> None:
-    """Write the Track A vs Track B structure comparison (AC-3.7)."""
+    """Write the Track A vs Track B comparison report and Pareto chart (AC-3.7)."""
+    if x_axis not in ("cost", "latency"):
+        raise typer.BadParameter("must be cost or latency", param_hint="--x-axis")
     try:
-        path = compare_runs(_run_dir(run_a), _run_dir(run_b), out_root=out)
+        result = compare_runs(
+            _run_dir(run_a),
+            _run_dir(run_b),
+            out_root=out,
+            report_dir=report_dir,
+            x_axis=cast(Axis, x_axis),
+        )
     except FileNotFoundError as exc:
         typer.echo(f"compare failed: {exc}", err=True)
         raise typer.Exit(1) from None
-    typer.echo(json.dumps({"report": str(path)}, ensure_ascii=False) if as_json else str(path))
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "report": str(result.report_path),
+                    "chart": str(result.chart_path),
+                    "json": str(result.json_path),
+                },
+                ensure_ascii=False,
+            )
+        )
+        return
+    typer.echo(f"report -> {result.report_path}")
+    typer.echo(f"chart  -> {result.chart_path}")
 
 
 @app.command()

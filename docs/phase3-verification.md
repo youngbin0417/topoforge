@@ -180,6 +180,27 @@ OK: 4 report(s) checked
 **남은 한계** — 60시드 중 Phase 2 5건·Phase 3 3건은 여전히 최고 후보를 놓친다. 그 시드들에서는 최고 후보가 측정된 항목에서 경쟁자와 **완전히 동일**하게 동작한다(예: Phase 3 seed=7은 49건 누적에서 6후보가 모두 0.8776). 이는 표본이 아니라 후보군 자체의 퇴화이므로, 스케줄러가 아니라 후보 다양성(변이 전략) 문제다. 45% 예산 안에서 어떤 컷 규칙으로도 분리할 수 없다.
 
 
+### 3.9 bench-compare 리포트 · 파레토 SVG (2026-12-15)
+
+`bench-compare`가 구조 대조 한 장에서 세 파일을 쓰도록 확장했다: `report.md`(베이스라인 vs 진화 최선 vs 파레토·지배 후보 + §8.3 대조), `pareto.svg`(stdlib만으로 그린 파레토 차트), `compare.json`. 베이스라인은 evolution이 run 시작 때 전체 split에서 측정해 `runs/{run_id}/artifacts/baselines.json`에 남기는 `seed:naive` 값이다.
+
+```bash
+uv run topoforge evolve --track a --generations 3 --run-id bc-a-fixture --out runs
+uv run topoforge evolve --track b --generations 2 --provider-mode fixture --run-id bc-b-fixture --out runs
+uv run topoforge bench-compare runs/bc-a-fixture runs/bc-b-fixture --report-dir bench/compare-fixture
+uv run python scripts/verify_claims.py bench/compare-fixture/report.md     # OK
+```
+
+| 확인한 것 | 결과 | 근거 |
+|---|---|---|
+| `.md`·`.svg`·`.json` 실제 생성 | 세 파일 생성, SVG는 `xml.etree`로 파싱되고 모든 좌표가 캔버스 안 | `bench/compare-fixture/`·`bench/compare-sim/` (gitignored) |
+| 파레토 · 베이스라인 · 지배 후보 구분 | §2에 `seed:naive` 행과 Δ, 차트에 사각형/원/다이아몬드/계단선 | `tests/unit/evolution/test_pareto_chart.py`·`test_compare_report.py` |
+| `[T0]`/`[T2]` 구분 | `fixture`·`simulated`→`[T0]`, `replay`→`[T1]`, `real`→`[T2]`; §1은 두 run 모두 `real`일 때만 수치 | 단위 테스트 `test_report_promotes_real_numbers_to_the_summary` |
+| 수치 주장 규칙 | `verify_claims.py` 통과 — 숫자 표에 `provider_mode`·`n_items`, §1에 비-real 수치 없음 | 위 재현 명령 |
+| `n_items` 불일치 경고 | 베이스라인 180 vs 최선 80(ASHA 마지막 rung)일 때 Δ를 비교 불가로 표시 | `bench/compare-sim/report.md` §2 |
+
+`[T2]`는 여전히 미검증이다: 두 run이 `real`일 때만 리포트 §1이 수치를 올리며, 그 실행은 아직 없다.
+
 ## 4. AC 상태
 
 | AC | 기준 | 상태 | 근거 |
@@ -190,7 +211,7 @@ OK: 4 report(s) checked
 | AC-3.4 | Docker 이미지 빌드·크기 < 300 MB·healthcheck·`/v1/run` 200 | **미검증** | 이 환경에 Docker 데몬이 없다(`docker: not found`). `make docker-check`와 `Dockerfile.j2`(multi-stage·non-root·HEALTHCHECK)는 준비됨 |
 | AC-3.5 | `emit_verified: true`가 gate 8단계 전부 pass일 때만 | **충족(T0)** | §3.2: 7 pass + 1 skip → false. `GateReport.emit_verified`는 전 단계 pass만 true |
 | AC-3.6 | `verify_claims.py`가 모든 수치에 `provider_mode` 태그 확인, fixture 수치의 §1 등장 0건 | **충족(T0)** | §3.6 + 단위 테스트 5건 |
-| AC-3.7 | 두 트랙 최종 구조 비교표 + 불일치 설명 | **부분** | 표·설명 자동 생성(`bench/compare/report.md`), Track B는 §8.3과 부분 일치. Track A는 fixture로 대조 불가(§3.5) |
+| AC-3.7 | 두 트랙 최종 구조 비교표 + 불일치 설명 | **부분** | `bench-compare`가 구조 대조 + 베이스라인/파레토/지배 후보를 `report.md`·`pareto.svg`·`compare.json`으로 생성(§3.9). Track B는 §8.3과 부분 일치, Track A는 fixture로 대조 불가(§3.5) |
 | AC-3.8 | README의 모든 명령이 깨끗한 클론에서 동작 (`make quickstart`) | **부분** | `make`가 없는 환경이라 단계별로 직접 실행: `uv sync` → `validate` → `emit --no-gate` → `pytest tests/unit tests/integration`(전부 통과) → `bench --track b --split golden` 통과. `make` 자체는 미실행 |
 
 ## 5. SPEC과 다른 점

@@ -146,11 +146,12 @@ async def test_bench_compare_explains_the_two_tracks(tmp_path: Path) -> None:
     (run_a / "best.genome.json").write_text(
         json.dumps(seed_by_name("a", "seed:verified").model_dump(mode="json")), encoding="utf-8"
     )
-    path = compare_runs(run_a, run_b, out_root=tmp_path / "bench")
-    text = path.read_text(encoding="utf-8")
+    result = compare_runs(run_a, run_b, out_root=tmp_path / "bench")
+    text = result.report_path.read_text(encoding="utf-8")
     assert "Track A vs Track B" in text
-    assert "## 3. 불일치 설명" in text
+    assert "## 6. 불일치 설명" in text
     assert "검색 툴" in text
+    assert result.chart_path.is_file()
 
 
 def test_structure_profile_reports_the_axes_the_spec_compares() -> None:

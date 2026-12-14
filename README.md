@@ -110,10 +110,31 @@ uv run topoforge evolve --track b --generations 20 --out runs
 
 # Measure on heldout (the only command allowed to read that split) and write bench/
 uv run topoforge bench --track b --split heldout --run <run_id>
-uv run topoforge bench-compare runs/<a_run> runs/<b_run>   # §8.3 structure comparison
+uv run topoforge bench-compare runs/<a_run> runs/<b_run>   # report.md + pareto.svg + compare.json
 uv run python scripts/verify_claims.py                     # every number needs its provider_mode
 uv run python scripts/reflective_ablation.py --seeds 5      # R-1..R-4 on vs off
 ```
+
+`bench-compare` is the one command that turns two runs into something a reviewer reads:
+
+```bash
+uv run topoforge bench-compare runs/<a_run> runs/<b_run> --report-dir bench/compare
+uv run topoforge bench-compare runs/<a_run> runs/<b_run> --x-axis latency   # x = p95 instead of cost
+```
+
+It writes three files into `bench/compare/` (or `--report-dir`):
+
+| file | what it holds |
+|---|---|
+| `report.md` | the single-prompt baseline (`seed:naive`) against the evolved graph and the Pareto candidates, the dominated candidates with the frontier member that beats them, and the §8.3 structure comparison. Every row carries `provider_mode`, `n_items` and an evidence tier: `[T0]` fixture/simulated, `[T1]` replay, `[T2]` real. |
+| `pareto.svg` | the Pareto chart: one panel per track, x = cost (or p95 with `--x-axis latency`), y = pass_rate, frontier as a staircase, baseline square, emitted genome diamond, dominated candidates as hollow circles, and a tooltip with each point's conditions. Standard library only — no plotting dependency, and it renders in a README. |
+| `compare.json` | the same rows, machine-readable. |
+
+The baseline is what the evolution run measured for `seed:naive` on its full split and wrote to
+`runs/{run_id}/artifacts/baselines.json`; a run from before that file existed is reported as
+"baseline not recorded" rather than compared against an invented number. §1 of `report.md` prints
+a pass_rate only when both runs were `real` — a `fixture` comparison is a structure comparison, and
+`scripts/verify_claims.py` checks that mechanically.
 
 ## Docker
 
@@ -180,7 +201,7 @@ about this image, and exactly what it cannot.
 | `src/topoforge/mutator/` | structural (S-1..S-7), reflective (R-1..R-4), crossover (C-1), selection; validates every child |
 | `src/topoforge/eval/` | dataset adapter, in-process or sandboxed runner, metrics, cache, budget guard, ASHA scheduler |
 | `src/topoforge/archive/` | MAP-Elites grid (log cost × latency bins) and Pareto extraction |
-| `src/topoforge/evolution/` | generation loop, per-track wiring, `bench`, artifacts (`runs/{run_id}/`) |
+| `src/topoforge/evolution/` | generation loop, per-track wiring, `bench`, the `bench-compare` report and its stdlib Pareto chart (`pareto_chart.py`), artifacts (`runs/{run_id}/`) |
 | `src/topoforge/config.py` | `topoforge.toml` loader; defaults are `provider_mode="fixture"` |
 | `src/topoforge/benchmarks/track_a/` | Track A schema, synthetic golden + dev sets and the pure field-level scorer |
 | `src/topoforge/benchmarks/track_b/` | incident schema (12 causes), synthetic generator, 12k runbook corpus + BM25 tool, scorer, simulated stand-in |
@@ -213,10 +234,11 @@ gate step and its log, and `EVAL_REPORT.md` labels every number with its `provid
 `fixture` results describe **structure**; they are never reported as accuracy, latency or cost.
 Without a real-provider run (`TF_ALLOW_REAL=1`, `TF_API_KEY`), `emit_verified` stays `false`.
 
-The same rule governs evolution and bench: `runs/{run_id}/report.md`, `pareto.json`,
-`bench/bench-*/report.md` and `manifest.json` carry `provider_mode` and `n_items` next to every
-number, `scripts/verify_claims.py` re-checks that mechanically, and a run that stops on budget
-keeps its results with `budget_truncated: true` instead of pretending to have finished.
+The same rule governs evolution, bench and the comparison: `runs/{run_id}/report.md`,
+`pareto.json`, `bench/bench-*/report.md`, `bench/compare/report.md` (and the chart's tooltips) and
+`manifest.json` carry `provider_mode` and `n_items` next to every number,
+`scripts/verify_claims.py` re-checks that mechanically, and a run that stops on budget keeps its
+results with `budget_truncated: true` instead of pretending to have finished.
 
 ## Status
 
