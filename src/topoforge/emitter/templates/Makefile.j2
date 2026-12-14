@@ -1,0 +1,13 @@
+.PHONY: install test run docker
+
+install:
+	uv sync
+
+test:
+	uv run pytest -q tests
+
+run:
+	TF_PROVIDER_MODE=fixture uv run uvicorn main:app --host 0.0.0.0 --port 8000
+
+docker:
+	docker build -t topoforge-service:{{ genome_id }} .
