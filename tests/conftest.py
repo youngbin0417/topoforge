@@ -13,6 +13,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from topoforge.benchmarks.common.protocol import Item
 from topoforge.emitter import emit
 from topoforge.seeds import seed_verified
 
@@ -93,3 +94,27 @@ def emitted_service(emitted_tree: Path) -> Iterator[str]:
 def slow_emitted_service(emitted_tree: Path) -> Iterator[str]:
     """A second instance with a fixed 200 ms fixture delay, so a deadline must trip."""
     yield from _boot(emitted_tree / "service", fixture_latency_ms=200)
+
+
+# --- Phase 2: a small on-disk split and a scripted provider for evolution tests ---------------
+
+
+@pytest.fixture()
+def small_dataset(tmp_path: Path) -> Path:
+    from tests.support import write_items
+
+    return write_items(tmp_path / "dev.jsonl")
+
+
+@pytest.fixture()
+def small_items(small_dataset: Path) -> list[Item]:
+    from topoforge.benchmarks.track_a.dataset import load_items
+
+    return load_items(small_dataset)
+
+
+@pytest.fixture()
+def scripted(small_items: list[Item]) -> object:
+    from tests.scripted import ScriptedProvider
+
+    return ScriptedProvider(small_items)

@@ -10,10 +10,15 @@ source_modules =
     topoforge.ir
 forbidden_modules =
     topoforge.cli
+    topoforge.config
     topoforge.emitter
     topoforge.runtime
     topoforge.seeds
     topoforge.benchmarks
+    topoforge.mutator
+    topoforge.eval
+    topoforge.archive
+    topoforge.evolution
     topoforge.errors
     httpx
     fastapi
@@ -27,7 +32,33 @@ type = layers
 layers =
     topoforge.cli
     topoforge.emitter
+    topoforge.evolution
+    topoforge.config
+    topoforge.archive
+    topoforge.mutator
+    topoforge.eval
     topoforge.runtime
     topoforge.seeds
     topoforge.benchmarks
     topoforge.ir
+
+[importlinter:contract:eval-does-not-mutate]
+name = evaluation never reaches into mutation or evolution
+type = forbidden
+source_modules =
+    topoforge.eval
+forbidden_modules =
+    topoforge.mutator
+    topoforge.archive
+    topoforge.evolution
+
+[importlinter:contract:mutator-stays-pure]
+name = mutation depends on the IR only
+type = forbidden
+source_modules =
+    topoforge.mutator
+forbidden_modules =
+    topoforge.eval
+    topoforge.archive
+    topoforge.runtime
+    topoforge.emitter

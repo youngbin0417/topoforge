@@ -21,6 +21,10 @@ DATA_DIR = Path(__file__).with_name("data")
 GOLDEN_PATH = DATA_DIR / "golden" / "golden_20.jsonl"
 GOLDEN_SEED = 20261214
 GOLDEN_COUNT = 20
+# The dev split is generated, not committed: the code PR stays free of data, and the items are
+# regenerable bit-for-bit from this seed (SPEC §8.1 asks for 120 dev items).
+DEV_SEED = 20261215
+DEV_COUNT = 120
 
 _BORROWERS: tuple[dict[str, str], ...] = (
     {"name": "(주)한빛물산", "business_registration_no": "123-45-67890", "industry_code": "C25999"},
@@ -55,7 +59,9 @@ def _format_money(value: float, currency: str) -> str:
     return f"{value:,.2f}달러"
 
 
-def generate(seed: int = GOLDEN_SEED, count: int = GOLDEN_COUNT) -> list[Item]:
+def generate(
+    seed: int = GOLDEN_SEED, count: int = GOLDEN_COUNT, *, prefix: str = "a_gold"
+) -> list[Item]:
     """Build ``count`` deterministic, synthetic Track A items."""
     rng = random.Random(seed)
     doc_types = tuple(_DOC_LABELS)
@@ -119,7 +125,7 @@ def generate(seed: int = GOLDEN_SEED, count: int = GOLDEN_COUNT) -> list[Item]:
         }
         items.append(
             Item(
-                item_id=f"a_gold_{index + 1:03d}",
+                item_id=f"{prefix}_{index + 1:03d}",
                 input={
                     "pages": pages,
                     "instruction": "Extract the loan fields. Use only the supplied pages.",
@@ -173,10 +179,18 @@ def load_golden() -> list[Item]:
     return load_items(GOLDEN_PATH)
 
 
+def generate_dev(seed: int = DEV_SEED, count: int = DEV_COUNT) -> list[Item]:
+    """The exploration split: 120 synthetic items, identical on every machine."""
+    return generate(seed=seed, count=count, prefix="a_dev")
+
+
 def load_split(split: str, *, data_dir: Path = DATA_DIR, allow_heldout: bool = False) -> list[Item]:
-    """Load ``golden`` (Phase 1) or a split file; heldout needs an explicit opt-in."""
+    """Load ``dev``/``golden`` or a split file; heldout needs an explicit opt-in."""
     if split == "golden":
         return load_items(data_dir / "golden" / "golden_20.jsonl")
+    if split == "dev":
+        path = data_dir / "dev.jsonl"
+        return load_items(path) if path.is_file() else generate_dev()
     if split == "heldout" and not allow_heldout:
         raise PermissionError("heldout is only readable from the bench command")
     path = data_dir / f"{split}.jsonl"
@@ -189,10 +203,13 @@ def load_split(split: str, *, data_dir: Path = DATA_DIR, allow_heldout: bool = F
 
 __all__ = [
     "DATA_DIR",
+    "DEV_COUNT",
+    "DEV_SEED",
     "GOLDEN_COUNT",
     "GOLDEN_PATH",
     "GOLDEN_SEED",
     "generate",
+    "generate_dev",
     "load_golden",
     "load_items",
     "load_split",

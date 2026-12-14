@@ -1,6 +1,6 @@
 UV ?= uv
 
-.PHONY: sync check lint typecheck test cov gate emit serve clean status
+.PHONY: sync check lint typecheck test cov gate emit serve evolve status clean seeds-check
 
 sync:
 	$(UV) sync
@@ -31,9 +31,16 @@ emit:
 serve:
 	$(UV) run topoforge serve --service build/track_a/service
 
+evolve:
+	$(UV) run topoforge evolve --generations 5 --out runs
+
+seeds-check:
+	$(UV) run pytest tests/unit/test_seeds.py -q
+
 status:
-	@echo "Phase 1 — see docs/phase1-runtime-emitter-verification.md for the evidence table."
-	@echo "Reproduce everything with: make check && make gate"
+	@echo "Phase 2 — evolve: make evolve / topoforge evolve -c topoforge.toml"
+	@echo "Evidence: docs/phase2-evolution-verification.md"
+	@echo "Reproduce everything with: make check && make gate && make evolve"
 
 clean:
 	rm -rf build runs .pytest_cache .ruff_cache .mypy_cache

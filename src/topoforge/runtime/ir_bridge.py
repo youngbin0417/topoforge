@@ -132,7 +132,7 @@ def node_spec(node: NodeBase) -> NodeSpec:
             variants=tuple(_variant(variant) for variant in node.variants),
         )
     if isinstance(node, JoinNode):
-        return NodeSpec(**common, arity=node.arity, mode=node.mode, quorum=node.quorum)
+        return NodeSpec(**common, kind="join", arity=node.arity, mode=node.mode, quorum=node.quorum)
     raise TypeError(f"unsupported node type {type(node).__name__}")
 
 

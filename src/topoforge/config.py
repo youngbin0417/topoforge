@@ -1,0 +1,129 @@
+"""Run configuration: ``topoforge.toml`` and its defaults (SPEC §9.1).
+
+``provider_mode`` defaults to ``"fixture"`` here on purpose: an accidental real-provider run
+spends money, and the SPEC's example file says ``"real"`` only because that is what a benchmark
+run looks like. Pass ``--provider-mode real`` (and the keys in ``.env``) when you mean it.
+"""
+
+from __future__ import annotations
+
+import tomllib
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from .eval.metrics import FitnessWeights, ProviderMode, SlaSpec
+
+Objective = Literal["cost", "latency", "balanced"]
+
+
+class RunSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    track: str = "a"
+    seed: int = 7
+    generations: int = Field(default=20, ge=0, le=500)
+    population: int = Field(default=16, ge=2, le=512)
+    offspring: int = Field(default=32, ge=1, le=2048)
+    max_item_evals: int = Field(default=40_000, ge=1)
+    max_usd: float = Field(default=8.0, gt=0)
+    max_usd_per_generation: float = Field(default=1.0, gt=0)
+    concurrency: int = Field(default=8, ge=1, le=64)
+    deadline_ms: int = Field(default=30_000, ge=100)
+    provider_mode: ProviderMode = "fixture"
+
+
+class DatasetSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    split: str = "dev"
+    path: str | None = None
+
+
+class AshaSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rungs: tuple[float, ...] = (0.1, 0.3, 1.0)
+    eta: int = Field(default=3, ge=2, le=16)
+    k_min: int = Field(default=20, ge=1)
+    finalists: int = Field(default=3, ge=1)
+    repeats: int = Field(default=1, ge=1, le=10)
+
+
+class ArchiveSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    cost_bins: int = Field(default=8, ge=1, le=64)
+    latency_bins: int = Field(default=8, ge=1, le=64)
+    calibrate: bool = True
+
+
+class MutationSection(BaseModel):
+    """Operator weights. Phase 2 ships S-1..S-4 and C-1, so ``reflective`` stays at 0."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    structural: float = Field(default=6.0, ge=0)
+    crossover: float = Field(default=2.0, ge=0)
+    max_nodes: int = Field(default=12, ge=2, le=64)
+    max_prompt_growth: float = Field(default=0.2, ge=0)
+    max_attempts: int = Field(default=8, ge=1, le=64)
+
+
+class EvolutionSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    elitism: int = Field(default=2, ge=0)
+    tournament_k: int = Field(default=3, ge=1)
+    patience: int = Field(default=5, ge=1)
+    improvement_epsilon: float = Field(default=1e-3, ge=0)
+
+
+class EmitSection(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    out: str = "build/track_a"
+    objective: Objective = "balanced"
+
+
+class RunConfig(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run: RunSection = Field(default_factory=RunSection)
+    sla: SlaSpec = Field(default_factory=SlaSpec)
+    dataset: DatasetSection = Field(default_factory=DatasetSection)
+    asha: AshaSection = Field(default_factory=AshaSection)
+    archive: ArchiveSection = Field(default_factory=ArchiveSection)
+    mutation: MutationSection = Field(default_factory=MutationSection)
+    evolution: EvolutionSection = Field(default_factory=EvolutionSection)
+    fitness: FitnessWeights = Field(default_factory=FitnessWeights)
+    emit: EmitSection = Field(default_factory=EmitSection)
+
+    @classmethod
+    def load(cls, path: str | Path | None = None) -> RunConfig:
+        """Read a TOML file; without one, the defaults above."""
+        if path is None:
+            return cls()
+        payload: dict[str, Any] = tomllib.loads(Path(path).read_text(encoding="utf-8"))
+        return cls.model_validate(payload)
+
+    def with_run(self, **overrides: object) -> RunConfig:
+        merged = {**self.run.model_dump(), **overrides}
+        return self.model_copy(update={"run": RunSection.model_validate(merged)})
+
+    def as_toml_document(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
+__all__ = [
+    "ArchiveSection",
+    "AshaSection",
+    "DatasetSection",
+    "EmitSection",
+    "EvolutionSection",
+    "MutationSection",
+    "Objective",
+    "RunConfig",
+    "RunSection",
+]

@@ -14,6 +14,7 @@ import pytest
 
 from topoforge.benchmarks.common.protocol import Item
 from topoforge.benchmarks.track_a.dataset import (
+    DEV_COUNT,
     GOLDEN_COUNT,
     GOLDEN_PATH,
     generate,
@@ -205,5 +206,11 @@ def test_committed_golden_file_matches_the_generator() -> None:
 def test_heldout_split_needs_an_explicit_opt_in() -> None:
     with pytest.raises(PermissionError):
         load_split("heldout")
-    with pytest.raises(FileNotFoundError):
-        load_split("dev")
+
+
+def test_dev_split_is_generated_deterministically() -> None:
+    first = load_split("dev")
+    second = load_split("dev")
+    assert len(first) == DEV_COUNT == 120
+    assert [item.item_id for item in first][:2] == ["a_dev_001", "a_dev_002"]
+    assert [item.gold for item in first] == [item.gold for item in second]
