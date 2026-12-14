@@ -1,11 +1,12 @@
-"""TopoForge CLI: ``validate``, ``emit``, ``serve`` (SPEC §9.2).
+"""TopoForge CLI: ``validate``, ``evolve``, ``archive``, ``pareto``, ``emit``, ``serve``.
 
-Exit codes are part of the contract: 0 ok, 1 invalid genome, 3 emit gate failed. Every
-command supports ``--json`` for scripts and CI.
+Exit codes are part of the contract: 0 ok, 1 invalid genome, 2 budget-truncated evolve,
+3 emit gate failed. Every command supports ``--json`` for scripts and CI (SPEC §9.2).
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -15,8 +16,11 @@ from typing import Annotated, Any
 import typer
 
 from . import __version__
+from .config import RunConfig
 from .emitter import emit
-from .errors import CompileError, EmitError
+from .errors import CompileError, EmitError, TopoForgeError
+from .evolution import EvolutionResult
+from .evolution import evolve as evolve_run
 from .ir import Diagnostic, TopologyGenome, validate_graph
 from .ir.types import ANY
 
@@ -30,6 +34,7 @@ _DEFAULT_OUT = Path("build/track_a")
 _DEFAULT_SERVICE = Path("build/track_a/service")
 _DEFAULT_HOST = "127.0.0.1"
 _DEFAULT_PORT = 8000
+_DEFAULT_RUNS = Path("runs")
 
 
 def _load(path: Path) -> TopologyGenome:
@@ -93,6 +98,156 @@ def validate(
         _print_diagnostics(diagnostics)
     if errors:
         raise typer.Exit(1)
+
+
+@app.command()
+def evolve(
+    config: Annotated[
+        Path | None, typer.Option("-c", "--config", help="topoforge.toml (defaults when absent)")
+    ] = None,
+    track: Annotated[str | None, typer.Option("--track", help="Benchmark track")] = None,
+    seed: Annotated[int | None, typer.Option("--seed", help="Run seed")] = None,
+    generations: Annotated[int | None, typer.Option("--generations", help="Generations")] = None,
+    max_item_evals: Annotated[
+        int | None, typer.Option("--max-item-evals", help="Item-evaluation budget")
+    ] = None,
+    provider_mode: Annotated[
+        str | None, typer.Option("--provider-mode", help="fixture | replay | real")
+    ] = None,
+    split: Annotated[str | None, typer.Option("--split", help="Dataset split (dev)")] = None,
+    out: Annotated[Path, typer.Option("--out", help="Runs directory")] = _DEFAULT_RUNS,
+    run_id: Annotated[str | None, typer.Option("--run-id", help="Fixed run id (repro)")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+) -> None:
+    """Evolve a population of genomes; exit 2 when the budget cut the run short."""
+    settings = RunConfig.load(config)
+    overrides: dict[str, object] = {
+        "track": track,
+        "seed": seed,
+        "generations": generations,
+        "max_item_evals": max_item_evals,
+        "provider_mode": provider_mode,
+    }
+    settings = settings.with_run(
+        **{key: value for key, value in overrides.items() if value is not None}
+    )
+    if split is not None:
+        settings = settings.model_copy(
+            update={"dataset": settings.dataset.model_copy(update={"split": split})}
+        )
+    try:
+        result = asyncio.run(evolve_run(settings, out_root=out, run_id=run_id))
+    except (
+        TopoForgeError,
+        NotImplementedError,
+        PermissionError,
+        FileNotFoundError,
+        KeyError,
+    ) as exc:
+        typer.echo(f"evolve failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+    _print_evolve(result, as_json=as_json)
+    if result.budget_truncated:
+        raise typer.Exit(2)
+
+
+def _print_evolve(result: EvolutionResult, *, as_json: bool) -> None:
+    if as_json:
+        typer.echo(
+            json.dumps(
+                {
+                    "run_id": result.run_id,
+                    "run_dir": str(result.run_dir),
+                    "best_genome_id": result.best.genome_id,
+                    "metrics": result.best_metrics.as_report_row(),
+                    "archive_coverage": result.archive.coverage(),
+                    "pareto_front": len(result.pareto["front"]),
+                    "item_evals": result.item_evals,
+                    "budget_truncated": result.budget_truncated,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+    typer.echo(f"run {result.run_id} -> {result.run_dir}")
+    typer.echo(f"  best {result.best.genome_id}")
+    metrics = result.best_metrics
+    typer.echo(
+        f"  pass_rate {metrics.pass_rate:.3f}  p95 {metrics.p95_latency_ms:.1f} ms"
+        f"  cost ${metrics.cost_usd_per_run:.6f}"
+    )
+    typer.echo(
+        f"  provider_mode {metrics.provider_mode}  n_items {metrics.n_items}"
+        f"  item_evals {result.item_evals}"
+    )
+    typer.echo(
+        f"  archive {result.archive.coverage()}/{result.archive.capacity()}"
+        f"  pareto {len(result.pareto['front'])}"
+    )
+    typer.echo(f"  budget_truncated {str(result.budget_truncated).lower()}")
+
+
+def _run_dir(run: Path) -> Path:
+    if (run / "manifest.json").is_file():
+        return run
+    nested = _DEFAULT_RUNS / run
+    if (nested / "manifest.json").is_file():
+        return nested
+    typer.echo(f"no run artifacts at {run} or {nested}", err=True)
+    raise typer.Exit(1)
+
+
+@app.command()
+def archive(
+    action: Annotated[str, typer.Argument(help="ls")],
+    run: Annotated[Path, typer.Argument(help="Run directory or run id")],
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+) -> None:
+    """Print the MAP-Elites grid of a run."""
+    if action != "ls":
+        typer.echo(f"unknown archive action '{action}' (try 'ls')", err=True)
+        raise typer.Exit(1)
+    payload = json.loads((_run_dir(run) / "archive" / "archive.json").read_text(encoding="utf-8"))
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    grid = payload["grid"]
+    typer.echo(
+        f"archive {payload['coverage']}/{payload['capacity']} cells"
+        f"  (cost bins {grid['cost_bins']}, latency bins {grid['latency_bins']})"
+    )
+    for cell in payload["cells"]:
+        typer.echo(
+            f"  [{cell['cost_bin']},{cell['latency_bin']}] {cell['genome_id']}"
+            f"  pass_rate {cell['pass_rate']:.3f}  cost ${cell['cost_usd_per_run']:.6f}"
+            f"  p95 {cell['p95_latency_ms']:.1f} ms  gen {cell['generation']}"
+        )
+
+
+@app.command()
+def pareto(
+    run: Annotated[Path, typer.Argument(help="Run directory or run id")],
+    objective: Annotated[str, typer.Option("--objective", help="cost | latency | balanced")] = (
+        "balanced"
+    ),
+    as_json: Annotated[bool, typer.Option("--json", help="Machine-readable output")] = False,
+) -> None:
+    """Print the Pareto front of a run."""
+    payload = json.loads((_run_dir(run) / "pareto.json").read_text(encoding="utf-8"))
+    if as_json:
+        typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+    typer.echo(
+        f"pareto {len(payload['front'])} genomes  sla_satisfied"
+        f" {str(payload['sla_satisfied']).lower()}  objective {objective}"
+    )
+    for entry in payload["front"]:
+        typer.echo(
+            f"  {entry['rank']}. {entry['genome_id']}  pass_rate {entry['pass_rate']:.3f}"
+            f"  cost ${entry['cost_usd_per_run']:.6f}  p95 {entry['p95_latency_ms']:.1f} ms"
+            f"  [{entry['provider_mode']}, n={entry['n_items']}]"
+        )
 
 
 def emit_command(
