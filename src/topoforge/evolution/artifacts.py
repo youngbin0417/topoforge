@@ -45,6 +45,7 @@ class GenerationRecord:
                 {
                     "rung": rung.rung,
                     "subset_size": rung.subset_size,
+                    "evidence_size": rung.evidence_size,
                     "executed": rung.executed,
                     "survivors": list(rung.survivors),
                 }

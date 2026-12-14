@@ -79,7 +79,7 @@ check_no_graph_frameworks: OK
 |---|---|---|---|
 | AC-2.1 | 변이 1,000회 예외 0, 폐기율 < 50% | **T0 통과** — 1,000회 적용, 예외 0, 수용 697 / 폐기 30.3% (`not_applicable` 141, `max_nodes` 162) | `tests/integration/test_mutation_fuzz.py` |
 | AC-2.2 | 모든 변이 결과가 `validate_graph` 통과 또는 코드 있는 진단 | **T0 통과** — 수용된 697개 전부 error 0. 게이트가 `V-12` 후보를 `invalid_graph`로 거부하는 실패 케이스 테스트 포함 | `tests/unit/mutator/test_structural.py::test_the_invariance_gate_rejects_an_invalid_candidate_with_codes` |
-| AC-2.3 | ASHA 항목-평가 ≤ 45%로 같은 best (dev, 5시드) | **T0 통과** — 18개체 × 120문항, 전량 2,160 대비 816 = **37.8%**, 5시드 모두 전량 평가와 같은 best | `tests/integration/test_asha.py` (5 파라미터) |
+| AC-2.3 | ASHA 항목-평가 ≤ 45%로 같은 best (dev, 5시드) | **T0 통과** — 18개체 × 120문항, 전량 2,160 대비 936 = **43.3%**, Phase 2·Phase 3 두 후보군 각 5시드 모두 전량 평가와 같은 best | `tests/integration/test_asha.py` (10 파라미터, 후보군 × 시드) |
 | AC-2.4 | 증분 탐색 best `pass_rate` ≥ 최고 시드 +15%p (5시드 평균) | **미검증 [T2 필요]** — 엔진·베이스라인·리포트 경로는 완료. 실 제공자 실행 없이는 수치를 만들지 않는다 | `report.md §2`가 시드 베이스라인과 변화량을 기록(현재 fixture) |
 | AC-2.5 | 아카이브 8×8 ≥ 8칸, `pareto.json` ≥ 3 | **메커니즘 T0 통과 / 규모 미충족** — 합성 메트릭으로 16칸·프론트 4개를 단위 테스트로 고정. fixture 20세대 실행은 7/64칸·프론트 1개(비용이 0이라 cost bin이 한 칸에 붕괴) | `tests/unit/archive/*`, `runs/phase2-milestone-fixture/archive/archive.json` |
 | AC-2.6 | 동일 시드 재실행 시 `genome_id`·`pass_rate` 동일 | **T0 통과** — 세대별 best id·pass_rate·아카이브 엘리트·파레토 구성원 동일(지연은 벽시계라 비교 대상 제외) | `tests/integration/test_reproducibility.py` |

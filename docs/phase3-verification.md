@@ -12,9 +12,9 @@
 ```bash
 cd projects/topoforge
 uv sync
-uv run pytest                                        # 381 passed in 41.8s
-uv run ruff check . && uv run ruff format --check .   # errors 0 / 130 files unchanged
-uv run mypy --strict src                             # no issues (66 files)
+uv run pytest                                        # 410 passed in 68.6s
+uv run ruff check . && uv run ruff format --check .   # errors 0 / 137 files unchanged
+uv run mypy --strict src                             # no issues (67 files)
 uv run lint-imports                                  # 4 contracts kept
 uv run python scripts/check_no_graph_frameworks.py src
 
@@ -53,9 +53,9 @@ uv run python scripts/reflective_ablation.py --seeds 5 --generations 3 --items 4
 ### 3.1 정적 검증 · 테스트
 
 ```text
-381 passed in 41.83s
-ruff check: All checks passed / ruff format --check: 130 files already formatted
-mypy --strict src: Success: no issues found in 66 source files
+410 passed in 68.60s
+ruff check: All checks passed / ruff format --check: 137 files already formatted
+mypy --strict src: Success: no issues found in 67 source files
 lint-imports: 4 kept, 0 broken (ir-is-pure / layers / eval-does-not-mutate / mutator-stays-pure)
 check_no_graph_frameworks: OK: no graph-framework imports
 ```
@@ -70,6 +70,8 @@ check_no_graph_frameworks: OK: no graph-framework imports
 | `tests/integration/test_track_b_bench.py` (8) | heldout 경계, 시드 검증, Track B evolve, bench 리포트 + `verify_claims`, `bench-compare`, CLI |
 | `tests/integration/test_sandbox.py` (3, `-m sandbox`) | 샌드박스 == in-process, 1ms 데드라인 → `harness_error`(성공 계산 금지), 직렬화 불가 제공자 거부 |
 | `tests/unit/test_verify_claims.py` (5) | 태그 없는 표 거부, §1의 fixture 수치 거부, 깨끗한/real 리포트 통과 |
+| `tests/unit/eval/test_scheduler.py` (3, 신규) | 누적 증거로 컷, `finalists` 하한 유지, 마지막 부분집합 승자를 union이 이기는지 (§3.8) |
+| `tests/integration/test_asha.py` (±10) | AC-2.3을 Phase 2·Phase 3 두 후보군 × 5시드로 확장 (§3.8) |
 
 ### 3.2 emit gate (AC-3.5)
 
@@ -147,9 +149,36 @@ OK: 4 report(s) checked
 - 1 ms 데드라인 → 자식이 실패 → 항목은 `status="harness_error"`이자 **실패**로 계상(`test_a_sandbox_death_is_a_failed_item_not_a_pass`).
 - real 제공자는 프로세스 경계를 넘을 수 없어 `Evaluator`가 생성 시점에 거부한다(egress 프록시는 미구현).
 
-### 3.8 관찰: ASHA rung 노이즈 (Phase 3 연산자 풀)
+### 3.8 ASHA 초기 rung 동률 탈락 — 원인과 수정
 
-같은 dev 120건·18후보·rungs 0.1/0.3/1.0에서, Phase 3 연산자 풀(S-1..S-7)로 후보를 만들면 최고 fitness 후보가 5시드 중 **1시드**에서 0.1 rung에서 떨어진다(0.8417 대신 0.8250). Phase 2 풀에서는 5/5였다. 원인은 동률 후보가 늘어난 것이며 SPEC §5.8의 “단일 rung 5%p 미만 차이는 순위로 쓰지 않는다” 경고와 같은 현상이다. AC-2.3은 Phase 2 후보 집합을 고정해 측정하고(`tests/integration/test_asha.py`의 `PHASE2_OPERATORS`), 이 관찰은 여기 기록한다.
+같은 dev 120건·18후보·rungs 0.1/0.3/1.0에서, Phase 3 연산자 풀(S-1,S-2,S-3,S-4,S-5,S-7)로 후보를 만들면 최고 fitness 후보가 5시드 중 1시드(seed=2)에서 0.1 rung에서 떨어져 0.8417 대신 0.8250이 반환됐다. Phase 2 풀에서는 5/5였다.
+
+**원인** — 두 결함의 조합이었다.
+
+1. **rung마다 그 rung의 부분집합만으로 순위를 매겼다.** 생존 후보는 앞 rung에서 이미 항목을 평가받았는데 그 증거를 버리고 현재 subset만 봤다. Phase 3 풀은 최고 후보가 120건 중 **0~3건**에서만 경쟁자와 다를 만큼 근접 동률이고(18후보 중 15후보가 3건 이내 차이), 20건짜리 첫 rung에서는 16후보가 pass_rate 0.85로 **완전 동률**이 된다. 동률이면 정렬 키 `(-fitness, genome_id)`의 두 번째 항, 즉 **콘텐츠 해시 순서**로 잘린다 — 근거가 아니라 해시 순서로 최고 후보가 탈락한 것이다.
+2. **`finalists`가 실제로는 도달 불가였다.** 18후보·η=3이면 18→6→2로 잘려 마지막 rung에 2후보만 도달한다. SPEC §5.8이 규정한 3후보 CI 비교(repeats·mean±95% CI·cost→p95 동점 규칙)가 애초에 실행되지 않았고, `finalists` 설정은 조용히 무시됐다.
+
+**수정** (`src/topoforge/eval/scheduler.py`)
+
+- 후보별로 이번 실행에서 평가한 모든 항목 행을 누적(`evidence`)하고, **각 rung의 컷을 그 누적 증거(union)에 대한 fitness로** 수행한다. 살아남은 후보는 모두 같은 항목 집합을 본 상태이므로 paired 비교 성질은 그대로이고, **추가 항목 평가는 0건**이다.
+- 비최종 rung은 **최소 `finalists`명을 유지**한다. 18→6→3이 되어 마지막 rung에서 실제로 3후보를 full split으로 비교한다. 비용은 18×20+6×36+3×120 = 936 = full sweep의 43.3%로 AC-2.3의 45% 이내다.
+
+**전후 (실제 스케줄러, 시드 1~60)**
+
+| 후보군 | 수정 전 | 수정 후 | 5시드 | 예산 점유 |
+|---|---|---|---|---|
+| Phase 2 (S-1..S-4, 18후보) | 55/60 | 55/60 | 5/5 | 37.8% → 43.3% |
+| Phase 3 (S-1..S-5, S-7, 18후보) | 48/60 | **57/60** | 4/5 → **5/5** | 37.8% → 43.3% |
+
+예산은 늘었지만 늘어난 몫은 마지막 rung의 세 번째 후보(120건)이고, 그 대가로 Phase 3에서 60시드 중 9건을 더 맞힌다. 결정적 재현성(AC-2.6)은 유지된다 — 난수를 새로 쓰지 않고 시드 파생 subset만 쓴다.
+
+**고정한 테스트**
+
+- `tests/integration/test_asha.py`: Phase 2/Phase 3 풀 × 5시드 = 10케이스. Phase 2만 보던 것을 Phase 3 전체 연산자 풀로 확장했다.
+- `tests/unit/eval/test_scheduler.py` (신규 3건): 누적 증거로 컷하는지, `finalists` 하한이 지켜지는지, "마지막 부분집합만 보면 이기는 후보"를 union이 올바로 이기는지. 구 구현으로 되돌리면 2건이 실제로 실패하는 것을 확인했다.
+
+**남은 한계** — 60시드 중 Phase 2 5건·Phase 3 3건은 여전히 최고 후보를 놓친다. 그 시드들에서는 최고 후보가 측정된 항목에서 경쟁자와 **완전히 동일**하게 동작한다(예: Phase 3 seed=7은 49건 누적에서 6후보가 모두 0.8776). 이는 표본이 아니라 후보군 자체의 퇴화이므로, 스케줄러가 아니라 후보 다양성(변이 전략) 문제다. 45% 예산 안에서 어떤 컷 규칙으로도 분리할 수 없다.
+
 
 ## 4. AC 상태
 
@@ -175,6 +204,7 @@ OK: 4 report(s) checked
 7. **Track A heldout 생성기 추가**: SPEC §8.1의 heldout 120건이 없어 AC-3.1을 잴 수 없었다. `HELDOUT_SEED=20261219`로 dev와 다른 문서 120건을 결정적으로 생성한다(골든 20건은 변경 없음 → N-13 해당 없음).
 8. **Track B 러너북 인덱스**: SPEC §8.2는 “입력에 러너북 인덱스(12k 문서)”를 적는다. 12,000건을 프롬프트에 넣으면 3초/2k 토큰 예산이 불가능하므로, **`runbook_search` 툴**로 같은 정보에 접근하게 했다(툴 결과가 `retrieved` 포트로 들어간다).
 9. **Track B 에미션**: `tool` 노드가 내장 툴이 아니면 emit preflight가 거부한다(`check_tool_support`). Track B 게놈은 in-process 벤치로 측정하고, 러너북 툴 구현을 동봉한 방출은 다음 단계다.
+10. **ASHA의 rung 컷 근거와 `finalists` 하한**: SPEC §5.8은 rung 부분집합만으로 `top_k`를 고르는 의사코드와 "최종 후보 3개"를 적는다. 구현은 컷을 **그 후보가 이번 실행에서 평가받은 모든 항목(union)** 에 대한 fitness로 내리고, 비최종 rung에서 `finalists` 밑으로 자르지 않는다(§3.8). 근거는 두 가지다 — 버려진 앞 rung의 항목은 이미 지불한 증거이고, 18→6→2로 자르면 `finalists`가 도달 불가가 되어 SPEC이 규정한 3후보 CI 비교가 실행되지 않는다. 비용은 full sweep의 37.8%→43.3%로 AC-2.3의 45% 이내다.
 
 ## 6. 검증하지 못한 것
 
@@ -186,6 +216,7 @@ OK: 4 report(s) checked
 - **AC-3.7의 Track A 쪽**: fixture 실행은 정확도 신호가 없어 구조 대조가 성립하지 않는다.
 - **`make` 자체**: 이 환경에 없어 대상 정의만 검증했다(각 대상의 명령은 직접 실행).
 - **CI 워크플로**: 이 저장소에는 `.github/workflows`가 없다. AC-3.6·AC-3.8의 “CI step/job”은 `make verify-claims`·`make quickstart`로만 존재하며, 자동 실행되는 CI는 없다.
+- **ASHA의 잔여 오답**: 60시드 중 Phase 2 5건·Phase 3 3건은 여전히 최고 후보를 놓친다(§3.8). 그 시드들에서는 최고 후보가 측정된 항목에서 경쟁자와 완전히 동일하게 동작해 45% 예산 안의 어떤 컷 규칙으로도 분리할 수 없다 — 남은 문제는 스케줄러가 아니라 후보군 퇴화(변이 다양성)다.
 
 ## 7. 다음
 
@@ -193,3 +224,4 @@ OK: 4 report(s) checked
 2. Docker가 있는 환경에서 `make docker-check`.
 3. AC-3.3 표본 확대(10시드·120문항)로 CI 분리 여부 재측정.
 4. 러너북 툴을 동봉한 Track B 에미션(툴 레지스트리 방출) → Track B도 `emit_verified`까지.
+5. Phase 3 후보군의 다양성 확보 — S-5/S-7을 거친 변이가 구조만 다르고 동작은 같은 후보를 대량으로 만든다(18후보 중 15후보가 3건 이내 차이). §3.8의 잔여 오답의 원인이다.
