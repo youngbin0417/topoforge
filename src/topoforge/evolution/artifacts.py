@@ -17,6 +17,9 @@ from ..eval.metrics import Metrics
 from ..eval.scheduler import RungOutcome
 from ..ir import TopologyGenome
 
+#: The single-prompt seed a comparison report measures the evolved graph against.
+BASELINE_LABEL = "seed:naive"
+
 
 @dataclass(frozen=True)
 class GenerationRecord:
@@ -81,12 +84,15 @@ def write_run(
     best_metrics: Metrics,
     rejected: Sequence[Mapping[str, Any]],
     report_body: str,
+    baselines: Mapping[str, Any] | None = None,
 ) -> Path:
     write_json(run_dir / "manifest.json", manifest)
     write_json(run_dir / "archive" / "archive.json", archive_document)
     write_json(run_dir / "pareto.json", pareto_document)
     write_json(run_dir / "best.genome.json", best.model_dump(mode="json"))
     write_json(run_dir / "artifacts" / "metrics.json", best_metrics.model_dump(mode="json"))
+    if baselines is not None:
+        write_json(run_dir / "artifacts" / "baselines.json", baselines)
     write_jsonl(run_dir / "mutations_rejected.jsonl", rejected)
     for record in generations:
         write_json(
@@ -225,4 +231,11 @@ def render_report(
     return "\n".join(lines)
 
 
-__all__ = ["GenerationRecord", "render_report", "write_json", "write_jsonl", "write_run"]
+__all__ = [
+    "BASELINE_LABEL",
+    "GenerationRecord",
+    "render_report",
+    "write_json",
+    "write_jsonl",
+    "write_run",
+]

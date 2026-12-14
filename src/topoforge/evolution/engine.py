@@ -53,7 +53,7 @@ from ..mutator import (
 )
 from ..runtime.provider import Provider, provider_from_mode
 from ..seeds import build_seeds
-from .artifacts import GenerationRecord, render_report, write_run
+from .artifacts import BASELINE_LABEL, GenerationRecord, render_report, write_run
 from .reflection import propose_hints
 from .tracks import TrackSetup, setup_for
 
@@ -276,6 +276,7 @@ async def evolve(
     rejected: list[dict[str, Any]] = []
     metrics_by_id: dict[str, Metrics] = {}
     seed_metrics: list[tuple[str, Metrics]] = []
+    seed_labels: dict[str, str] = {}
     records: list[GenerationRecord] = []
     budget_truncated = False
     baseline_evals = 0
@@ -314,6 +315,7 @@ async def evolve(
                     break
                 metrics_by_id[seed_genome.genome_id] = seed_result.metrics
                 seed_metrics.append((seed_genome.genome_id, seed_result.metrics))
+                seed_labels[seed_genome.genome_id] = seed_genome.lineage.operators[0]
                 baseline.append(seed_genome)
                 baseline_evals += seed_result.item_evals
             if not seed_metrics:
@@ -518,6 +520,19 @@ async def evolve(
         notes=notes,
         reflections=reflections,
     )
+    baselines_document: dict[str, Any] = {
+        "track": config.run.track,
+        "generated_at": stamp,
+        "baseline_label": BASELINE_LABEL,
+        "rows": [
+            {
+                "label": seed_labels.get(genome_id, genome_id),
+                "genome_id": genome_id,
+                "metrics": metrics.as_report_row(),
+            }
+            for genome_id, metrics in seed_metrics
+        ],
+    }
     run_dir = Path(out_root) / identifier
     if write:
         write_run(
@@ -530,6 +545,7 @@ async def evolve(
             best_metrics=best_metrics,
             rejected=rejected,
             report_body=report,
+            baselines=baselines_document,
         )
     return EvolutionResult(
         run_id=identifier,
