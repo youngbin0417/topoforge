@@ -13,6 +13,7 @@ forbidden_modules =
     topoforge.emitter
     topoforge.runtime
     topoforge.seeds
+    topoforge.benchmarks
     topoforge.errors
     httpx
     fastapi
@@ -28,4 +29,5 @@ layers =
     topoforge.emitter
     topoforge.runtime
     topoforge.seeds
+    topoforge.benchmarks
     topoforge.ir
