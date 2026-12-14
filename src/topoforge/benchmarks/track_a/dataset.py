@@ -25,6 +25,10 @@ GOLDEN_COUNT = 20
 # regenerable bit-for-bit from this seed (SPEC §8.1 asks for 120 dev items).
 DEV_SEED = 20261215
 DEV_COUNT = 120
+# The heldout split is generated too (SPEC §8.1 asks for 120 items) and is readable only through
+# ``bench``: a different seed means different documents and different labels.
+HELDOUT_SEED = 20261219
+HELDOUT_COUNT = 120
 
 _BORROWERS: tuple[dict[str, str], ...] = (
     {"name": "(주)한빛물산", "business_registration_no": "123-45-67890", "industry_code": "C25999"},
@@ -184,6 +188,11 @@ def generate_dev(seed: int = DEV_SEED, count: int = DEV_COUNT) -> list[Item]:
     return generate(seed=seed, count=count, prefix="a_dev")
 
 
+def generate_heldout(seed: int = HELDOUT_SEED, count: int = HELDOUT_COUNT) -> list[Item]:
+    """The reporting split: 120 items no evolution run ever sees (SPEC §8.0)."""
+    return generate(seed=seed, count=count, prefix="a_held")
+
+
 def load_split(split: str, *, data_dir: Path = DATA_DIR, allow_heldout: bool = False) -> list[Item]:
     """Load ``dev``/``golden`` or a split file; heldout needs an explicit opt-in."""
     if split == "golden":
@@ -191,8 +200,11 @@ def load_split(split: str, *, data_dir: Path = DATA_DIR, allow_heldout: bool = F
     if split == "dev":
         path = data_dir / "dev.jsonl"
         return load_items(path) if path.is_file() else generate_dev()
-    if split == "heldout" and not allow_heldout:
-        raise PermissionError("heldout is only readable from the bench command")
+    if split == "heldout":
+        if not allow_heldout:
+            raise PermissionError("heldout is only readable from the bench command")
+        path = data_dir / "heldout.jsonl"
+        return load_items(path) if path.is_file() else generate_heldout()
     path = data_dir / f"{split}.jsonl"
     if not path.is_file():
         raise FileNotFoundError(
@@ -208,8 +220,11 @@ __all__ = [
     "GOLDEN_COUNT",
     "GOLDEN_PATH",
     "GOLDEN_SEED",
+    "HELDOUT_COUNT",
+    "HELDOUT_SEED",
     "generate",
     "generate_dev",
+    "generate_heldout",
     "load_golden",
     "load_items",
     "load_split",
