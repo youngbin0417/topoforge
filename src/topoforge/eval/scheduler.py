@@ -4,6 +4,20 @@ Rungs ``[0.1, 0.3, 1.0]``, η=3, at least ``k_min`` items per rung. Every surviv
 re-evaluated on the *same* subset as its rivals (paired comparison), which is what makes a
 36% item-eval budget find the same best genome as a full sweep.
 
+A candidate is ranked on **every item it has been evaluated on in this run**, not only on the
+current rung's subset. Those earlier items were already paid for, and throwing them away is
+what let a 20-item first rung decide the whole run: with the Phase 3 operator pool sixteen
+candidates tie exactly on 20 items, and the cut then fell on ``genome_id`` — a content hash,
+so the best candidate was dropped by hash order rather than by evidence. Pooling keeps the
+comparison paired (everyone alive at a rung has seen the same item sets, so the union is the
+same for all of them) and costs no extra item evaluations.
+
+Every non-final rung keeps at least ``finalists`` candidates. Without the floor an 18-candidate
+run is cut 18 → 6 → 2, so only two reach the final rung and SPEC §5.8's three-way comparison
+(repeats, mean ± 95% CI, cost → p95 tie rule) never happens — the configured ``finalists``
+count was silently unreachable. The floor is the "spare slot" that keeps a wide tie from
+being decided before the full split measures it.
+
 Final candidates are re-evaluated ``repeats`` times and compared on mean ± 95% CI; when the
 intervals overlap, the cheaper/faster candidate wins (SPEC §5.8 tie rule). With a
 deterministic provider the repeats are cache hits, so the interval collapses to zero and the
@@ -13,14 +27,14 @@ tie rule decides on cost then p95 — no fake noise is invented.
 from __future__ import annotations
 
 import random
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from ..benchmarks.common.protocol import Item
 from ..ir import TopologyGenome
-from .metrics import FitnessWeights, Metrics, SlaSpec, ci95, fitness, mean_metrics
+from .metrics import FitnessWeights, Metrics, ProviderMode, SlaSpec, ci95, fitness, mean_metrics
 from .results import ItemResult
-from .runner import Evaluator
+from .runner import Evaluator, aggregate
 
 DEFAULT_RUNGS: tuple[float, ...] = (0.1, 0.3, 1.0)
 
@@ -31,6 +45,9 @@ class RungOutcome:
     subset_size: int
     executed: int
     survivors: tuple[str, ...]
+    # How many distinct items the survivors' ranking was computed on: this rung's subset plus
+    # every item an earlier rung already measured for them (``>= subset_size``).
+    evidence_size: int = 0
 
 
 @dataclass(frozen=True)
@@ -90,6 +107,11 @@ def select_best(
     return min(contenders, key=tie_break)
 
 
+def _accumulated(results: Mapping[str, ItemResult], provider_mode: ProviderMode) -> Metrics:
+    """Metrics over every distinct item a candidate has been measured on in this run."""
+    return aggregate([results[item_id] for item_id in sorted(results)], provider_mode=provider_mode)
+
+
 async def run_asha(
     candidates: Sequence[TopologyGenome],
     items: Sequence[Item],
@@ -110,10 +132,22 @@ async def run_asha(
     by_id = {genome.genome_id: genome for genome in candidates}
     alive = list(dict.fromkeys(genome.genome_id for genome in candidates))
     metrics: dict[str, Metrics] = {}
+    # Every item row a candidate has produced in this run, keyed by item id: the evidence its
+    # ranking is built on. Revisiting an item overwrites its row, so the map is the paid-for set.
+    evidence: dict[str, dict[str, ItemResult]] = {genome_id: {} for genome_id in alive}
     failures: dict[str, tuple[ItemResult, ...]] = {}
     outcomes: list[RungOutcome] = []
     item_evals = 0
     truncated = False
+    provider_mode: ProviderMode = "fixture"
+
+    def ranked_by_evidence(pool: Sequence[str]) -> list[str]:
+        scores = {
+            genome_id: fitness(_accumulated(evidence[genome_id], provider_mode), sla, weights)
+            for genome_id in pool
+            if evidence[genome_id]
+        }
+        return sorted(scores, key=lambda genome_id: (-scores[genome_id], genome_id))
 
     for index, rung in enumerate(rungs):
         evaluated: list[str] = []
@@ -128,7 +162,10 @@ async def run_asha(
                 # The budget ran out before this candidate was measured: do not rank a zero.
                 truncated = True
                 break
+            provider_mode = result.metrics.provider_mode
             metrics[genome_id] = result.metrics
+            for item_row in result.items:
+                evidence[genome_id][item_row.item_id] = item_row
             if rung == rungs[-1]:
                 failures[genome_id] = tuple(item for item in result.items if not item.passed)
             evaluated.append(genome_id)
@@ -137,17 +174,22 @@ async def run_asha(
                 break
         if not evaluated:
             break
-        ranked = sorted(
-            evaluated, key=lambda genome_id: (-fitness(metrics[genome_id], sla, weights), genome_id)
-        )
+        ranked = ranked_by_evidence(evaluated)
         last = index == len(rungs) - 1
-        survivors = tuple(ranked[: finalists if last else max(1, len(ranked) // eta)])
+        if last:
+            survivors = tuple(ranked[:finalists])
+        else:
+            # Never cut below `finalists`: the last rung is the only one that sees the full
+            # split, so a narrower cut would decide the run on the small subsets.
+            keep = max(1, len(ranked) // eta)
+            survivors = tuple(ranked[: min(len(ranked), max(keep, finalists))])
         outcomes.append(
             RungOutcome(
                 rung=rung,
                 subset_size=len(subsets[rung]),
                 executed=len(evaluated),
                 survivors=survivors,
+                evidence_size=max(len(evidence[genome_id]) for genome_id in evaluated),
             )
         )
         alive = list(survivors)
