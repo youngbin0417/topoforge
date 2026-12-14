@@ -7,10 +7,12 @@ forbidden import fails the unit suite even before CI's import-linter runs.
 from __future__ import annotations
 
 import ast
+import sys
 from pathlib import Path
 
 IR_DIR = Path(__file__).resolve().parents[3] / "src" / "topoforge" / "ir"
-ALLOWED_ROOTS = {"__future__", "typing", "hashlib", "json", "pydantic"}
+# N-5 is "stdlib + pydantic"; stdlib_module_names is the machine-checkable form of that.
+ALLOWED_ROOTS = set(sys.stdlib_module_names) | {"pydantic"}
 
 
 def _ir_files() -> list[Path]:

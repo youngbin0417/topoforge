@@ -1,0 +1,50 @@
+"""Self-contained service emitted by TopoForge from genome {{ genome_id }}.
+
+No framework beyond FastAPI/uvicorn, no TopoForge import, no dynamic graph loading.
+"""
+
+from __future__ import annotations
+
+from fastapi.testclient import TestClient
+
+from main import app
+from runtime.provider import synthesize
+from schemas import GRAPH_INPUT_SCHEMA
+
+
+def _client() -> TestClient:
+    return TestClient(app)
+
+
+def _sample_input() -> dict[str, object]:
+    value = synthesize(GRAPH_INPUT_SCHEMA, seed=7)
+    return value if isinstance(value, dict) else {}
+
+
+def test_healthz_reports_ok() -> None:
+    response = _client().get("/healthz")
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["genome_id"] == "{{ genome_id }}"
+
+
+def test_run_returns_output_and_trace() -> None:
+    response = _client().post("/v1/run", json={"input": _sample_input()})
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["output"]
+    assert body["trace"]["spans"]
+    assert response.headers["x-trace-id"]
+
+
+def test_metrics_exposes_counters() -> None:
+    response = _client().get("/metrics")
+    assert response.status_code == 200
+    assert "topoforge_requests_total" in response.text
+
+
+def test_topology_is_served() -> None:
+    response = _client().get("/v1/topology")
+    assert response.status_code == 200
+    assert response.json()["schema_version"] == 1

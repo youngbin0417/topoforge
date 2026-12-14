@@ -1,0 +1,20 @@
+"""Schema models generated from the genome's TopoType ports (SPEC §4.8)."""
+
+from __future__ import annotations
+
+from runtime.provider import synthesize
+from schemas import GRAPH_OUTPUT_SCHEMA, OUTPUT_SCHEMAS, {{ graph_output_model }}
+
+
+def test_every_output_schema_is_plain_dict() -> None:
+    assert OUTPUT_SCHEMAS
+    for name, schema in OUTPUT_SCHEMAS.items():
+        assert isinstance(name, str)
+        assert schema == {} or ("type" in schema or "anyOf" in schema or "enum" in schema)
+
+
+def test_graph_output_model_accepts_synthesized_value() -> None:
+    value = synthesize(GRAPH_OUTPUT_SCHEMA, seed=11)
+    assert isinstance(value, dict)
+    model = {{ graph_output_model }}(**value)
+    assert model is not None

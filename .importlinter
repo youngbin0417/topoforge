@@ -1,0 +1,33 @@
+[importlinter]
+root_packages =
+    topoforge
+include_external_packages = True
+
+[importlinter:contract:ir-is-pure]
+name = IR must not depend on anything but stdlib and pydantic
+type = forbidden
+source_modules =
+    topoforge.ir
+forbidden_modules =
+    topoforge.cli
+    topoforge.emitter
+    topoforge.runtime
+    topoforge.seeds
+    topoforge.benchmarks
+    topoforge.errors
+    httpx
+    fastapi
+    jinja2
+    typer
+    uvicorn
+
+[importlinter:contract:layers]
+name = layered architecture, one direction only
+type = layers
+layers =
+    topoforge.cli
+    topoforge.emitter
+    topoforge.runtime
+    topoforge.seeds
+    topoforge.benchmarks
+    topoforge.ir
