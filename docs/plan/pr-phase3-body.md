@@ -18,7 +18,7 @@ Phase 3를 붙였다: **반성 변이(R-1~R-4)** 가 실패 트레이스를 읽�
 - [x] `[T2]` 항목(AC-3.1·AC-3.2): **미실행** — 실 키/예산 승인 전에는 `fixture`·`simulated` 수치를 성능으로 쓰지 않는다. 경로(`bench --split heldout`)와 계산은 준비됨
 - [x] 실패 경로 실제 실행: 1 ms 데드라인 샌드박스가 항목을 `status="harness_error"`이자 **실패**로 계상(`test_a_sandbox_death_is_a_failed_item_not_a_pass`), verifier repair가 실패하면 통과로 두지 않음, `verify_claims.py`가 `provider_mode` 없는 표·§1의 fixture 수치를 거부(단위 테스트 5건)
 - [x] emit gate 8단계: 7 pass + `real-run-5` skip → `emit_verified: false`(AC-3.5)
-- [x] PR CI 초록불은 실측 통과가 아님을 확인
+- [x] PR CI 초록불은 실측 통과가 아님을 확인 (이 저장소에는 `.github/workflows`가 없어 자동 CI는 돌지 않는다 — `make check`·`make verify-claims`가 같은 검사를 로컬에서 한다)
 - [ ] Docker(AC-3.4): 이 환경에 데몬이 없어 **미검증**. `make docker-check`와 multi-stage/non-root/HEALTHCHECK `Dockerfile.j2`는 준비됨
 
 ### AC 상태

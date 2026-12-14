@@ -185,6 +185,7 @@ OK: 4 report(s) checked
 - **AC-3.3의 CI 분리**: 표본을 늘리거나 반복을 늘려 재측정해야 한다(현재 5시드·40문항·3세대).
 - **AC-3.7의 Track A 쪽**: fixture 실행은 정확도 신호가 없어 구조 대조가 성립하지 않는다.
 - **`make` 자체**: 이 환경에 없어 대상 정의만 검증했다(각 대상의 명령은 직접 실행).
+- **CI 워크플로**: 이 저장소에는 `.github/workflows`가 없다. AC-3.6·AC-3.8의 “CI step/job”은 `make verify-claims`·`make quickstart`로만 존재하며, 자동 실행되는 CI는 없다.
 
 ## 7. 다음
 
