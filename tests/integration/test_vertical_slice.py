@@ -30,7 +30,19 @@ def test_seed_runs_through_the_runtime() -> None:
         deadline_ms=10_000,
     )
     result = asyncio.run(executor.run({"context": "Invoice 1,250,000 KRW"}))
-    assert result.output["final"]["doc_type"] in {"invoice", "contract"}
+    assert result.output["final"]["doc_type"] in {
+        "loan_application",
+        "financial_statement",
+        "guarantee",
+        "covenant",
+    }
+    assert set(result.output["final"]) == {
+        "doc_type",
+        "borrower",
+        "amounts",
+        "covenants",
+        "risk_flags",
+    }
     assert result.metrics.provider_mode == "fixture"
     assert [span.node for span in result.trace] == ["extract", "check"]
     assert result.trace[1].status == "ok"

@@ -41,6 +41,7 @@ make gate       # emit + 8-step gate (step 8 needs TF_ALLOW_REAL=1 and TF_API_KE
 | `src/topoforge/ir/` | `TopoType` lattice, six node kinds, graph, genome, static validation, pydantic/JSON-schema generation |
 | `src/topoforge/runtime/` | framework-free executor, provider adapters, tracing, cost, FastAPI factory — **copied into emitted services** |
 | `src/topoforge/emitter/` | code generation, emit gate, emission manifest, `EVAL_REPORT.md` |
+| `src/topoforge/benchmarks/track_a/` | Track A schema, synthetic golden set and the pure field-level scorer |
 | `src/topoforge/cli.py` | `validate` / `emit` / `serve` / `version` |
 | `seeds/track_a/` | hand-written `seed:verified` genome (synthetic, no customer data) |
 | `tests/` | unit, integration (IR → runtime → emit → run), conformance (emitted contract) |
@@ -60,6 +61,6 @@ Without a real-provider run (`TF_ALLOW_REAL=1`, `TF_API_KEY`), `emit_verified` s
 
 ## Status
 
-Phase 1 (IR, runtime, emitter, CLI, gate) is implemented. Phase 2 (mutation, ASHA, archive) and
+Phase 1 (IR, runtime, emitter, Track A scorer, CLI, gate) is implemented. Phase 2 (mutation, ASHA, archive) and
 Phase 3 (reflective mutation, Track B, Docker hardening) follow `SPEC.md` §12.
 See `docs/phase1-runtime-emitter-verification.md` for the verification record.

@@ -3,7 +3,7 @@
 | 항목 | 값 |
 |---|---|
 | 실행일 | 2026-12-14 |
-| 범위 | `ir/schema.py`, `runtime/**`, `emitter/**`, `cli.py`, `seeds/`, `tests/**`, `Makefile`, `.importlinter`, `scripts/check_no_graph_frameworks.py` |
+| 범위 | `ir/schema.py`, `runtime/**`, `emitter/**`, `benchmarks/track_a/**`, `cli.py`, `seeds/`, `tests/**`, `Makefile`, `.importlinter`, `scripts/check_no_graph_frameworks.py` |
 | 실행 환경 | Python 3.12.16 · pydantic 2.14.4 · openai 3.68.0 · fastapi 0.168.0 · uvicorn 0.56.0 · typer 0.29.3 · jinja2 3.1.6 · httpx 0.29.0 · ruff 0.17.7 · mypy 2.4.1 · pytest 9.2.0 · import-linter 2.17 |
 | 국면 | [T0] 구조 검증 (fixture). [T2] 실측은 게이트 8단계에서만 시도되며, 키가 없으면 `skip` |
 
@@ -12,9 +12,9 @@
 ```bash
 cd projects/topoforge
 uv sync
-uv run pytest                                        # 208 passed
+uv run pytest                                        # 227 passed
 uv run ruff check . && uv run ruff format --check .   # errors 0 / unchanged
-uv run mypy --strict src                             # no issues
+uv run mypy --strict src                             # no issues (33 files)
 uv run lint-imports && uv run python scripts/check_no_graph_frameworks.py src
 ```
 
@@ -30,7 +30,7 @@ uv run topoforge emit seeds/track_a/seed_verified.json --out build/track_a
 ### `uv run pytest`
 
 ```text
-208 passed in 14.48s
+227 passed in 12.10s
 ```
 
 | 파일 | 테스트 수 |
@@ -47,11 +47,12 @@ uv run topoforge emit seeds/track_a/seed_verified.json --out build/track_a
 | `tests/unit/runtime/test_server.py` | 9 |
 | `tests/unit/runtime/test_validate.py` | 9 |
 | `tests/unit/emitter/test_codegen.py` | 13 |
+| `tests/unit/benchmarks/test_track_a_scoring.py` | 19 |
 | `tests/unit/test_cli.py` | 9 |
 | `tests/unit/test_seeds.py` | 5 |
 | `tests/conformance/test_contract.py` | 9 |
 | `tests/integration/test_vertical_slice.py` | 4 |
-| **합계** | **208** |
+| **합계** | **227** |
 
 ### `uv run pytest --cov=topoforge.ir` (AC-1.1: ≥ 90%)
 
@@ -62,20 +63,20 @@ src/topoforge/ir/__init__.py       7      0      0      0   100%
 src/topoforge/ir/genome.py        37      0      0      0   100%
 src/topoforge/ir/graph.py         25      0      0      0   100%
 src/topoforge/ir/nodes.py        141      1     12      0    99%
-src/topoforge/ir/schema.py       191     14     68      9    91%
+src/topoforge/ir/schema.py       191     13     68      9    92%
 src/topoforge/ir/types.py        118      4     74      4    96%
 src/topoforge/ir/validate.py     150      3    106      2    98%
 ----------------------------------------------------------------
-TOTAL                            669     22    260     15    96%
+TOTAL                            669     21    260     15    96%
 ```
 
 ### 정적 검사
 
 | 검사 | 명령 | 결과 |
 |---|---|---|
-| 린트 | `uv run ruff check .` | All checks passed (52 files) |
-| 포맷 | `uv run ruff format --check .` | 52 files already formatted |
-| 타입 | `uv run mypy --strict src` | Success: no issues found in 27 source files |
+| 린트 | `uv run ruff check .` | All checks passed (65 files) |
+| 포맷 | `uv run ruff format --check .` | 65 files already formatted |
+| 타입 | `uv run mypy --strict src` | Success: no issues found in 33 source files |
 | 경계 | `uv run lint-imports` | 2 contracts kept (ir-is-pure, layers) |
 | 프레임워크 금지 | `uv run python scripts/check_no_graph_frameworks.py src` | OK: no graph-framework imports |
 
@@ -90,12 +91,12 @@ TOTAL                            669     22    260     15    96%
 | 3. mypy --strict | pass | `build/track_a/artifacts/gate/mypy-strict.txt` |
 | 4. pytest (방출 코드 자체 테스트) | pass | `build/track_a/artifacts/gate/pytest.txt` |
 | 5. 의존성 (`import main`, topoforge·langgraph 미사용) | pass | `build/track_a/artifacts/gate/dependencies.txt` |
-| 6. 부팅 + `/healthz` | pass, **264 ms** (기준 5,000 ms) | `build/track_a/artifacts/gate/boot.txt` |
+| 6. 부팅 + `/healthz` | pass, **262–318 ms** (반복 실행 관측 범위, 기준 5,000 ms) | `build/track_a/artifacts/gate/boot.txt` |
 | 7. `/v1/run` 3건 계약 | pass (200, output/trace/metrics, `x-trace-id`) | `build/track_a/artifacts/gate/contract.jsonl` |
 | 8. `/v1/run` 5건 실측 | **skip** — `TF_ALLOW_REAL`/`TF_API_KEY` 없음 | `build/track_a/artifacts/gate/real_run.jsonl` |
 
 `emit_verified: false` — 8단계가 skip이면 검증 완료를 주장하지 않는다(SPEC §7.6). CLI는 이때
-종료 코드 **3**을 낸다(직접 확인). `code_hash = sha256:ffcce1f6…48c8d27`.
+종료 코드 **3**을 낸다(직접 확인). `code_hash = sha256:6d600ae9…0ee2e5`.
 
 ### CLI 종료 코드
 
@@ -119,11 +120,11 @@ TOTAL                            669     22    260     15    96%
 | AC-1.5 방출 코드 ruff/mypy 오류 0, 그래프 프레임워크 미사용 | 충족 (게이트 1~3, 5) | §2 게이트 |
 | AC-1.6 부팅 후 `/healthz` 200, `/v1/run` 3건 200, `x-trace-id` | 충족 (게이트 6~7, `tests/conformance`) | §2 |
 | AC-1.7 동일 게놈 2회 방출 → `code_hash` 동일 | 충족 (`tests/unit/emitter/test_codegen.py`, integration) | §2 |
-| AC-1.8 Track A 채점기 골든 20건 일치 | **미충족** — Track A 채점기·골든셋은 이번 범위에 넣지 않았다(Phase 2 진화 엔진과 함께). `tests/unit/benchmarks/` 없음 | — |
+| AC-1.8 Track A 채점기 골든 20건 일치 | 충족 — 합성 골든 20건을 생성기로 만들고, 7개 단언별 손계산 기대값 표를 테스트로 고정 (`tests/unit/benchmarks/test_track_a_scoring.py`, 19개) | §2 |
 | AC-1.9 [T2] `seed:verified` dev 20건 실측 | **미실행** — 실 제공자 키 없음. 게이트 8단계가 코드로 존재하고, `TF_ALLOW_REAL=1 TF_API_KEY=…`이면 5건 실측을 수행한다 | `emitter/gate.py::_real_run_check` |
 
-AC-1.8·1.9가 비어 있으므로 **Phase 1 종료 선언은 하지 않는다.** 구현 슬라이스는 끝났고,
-남은 두 항목은 (a) Track A 데이터·채점기, (b) 실 제공자 1회 실행이다.
+AC-1.9(실측)가 비어 있으므로 **Phase 1 종료 선언은 하지 않는다.** 구현 슬라이스는 끝났고,
+남은 항목은 실 제공자 1회 실행(20건)이다.
 
 ## 4. 구현 요약
 
@@ -140,8 +141,10 @@ AC-1.8·1.9가 비어 있으므로 **Phase 1 종료 선언은 하지 않는다.*
   emission_manifest), `EVAL_REPORT.md`를 생성. `emission_manifest.json`은 파일별 sha256과
   게이트 단계·증거 경로를 담고, `code_hash`는 `service/**`만 해시한다. 게이트는 8단계를
   서브프로세스로 실행하고 각 단계 로그를 `artifacts/gate/`에 남긴다.
+- `benchmarks/track_a/` — SPEC §8.1 스키마(`LOAN_EXTRACTION`), 결정적 합성 생성기와 커밋된
+  골든 20건, 필드 단위·F1·인용 검증을 수행하는 순수 채점기. 시드는 이 스키마를 그대로 쓴다.
 - `cli.py` — `validate` / `emit` / `serve` / `version`, `--json`, 계약된 종료 코드.
-- `seeds/track_a/seed_verified.json` — 합성 스키마만 사용하는 손으로 쓴 게놈(시크릿·고객 데이터 없음).
+- `seeds/track_a/seed_verified.json` — Track A 스키마를 쓰는 손으로 쓴 게놈(합성 데이터만, 시크릿·고객 데이터 없음).
 
 ## 5. SPEC과 다르게 구현한 점
 
@@ -174,7 +177,8 @@ AC-1.8·1.9가 비어 있으므로 **Phase 1 종료 선언은 하지 않는다.*
 
 - **실 제공자 실측(AC-1.9)**: `TF_ALLOW_REAL=1` + `TF_API_KEY` + `TF_MAX_USD`로 5건(게이트) /
   20건(AC)을 돌려야 한다. 이 환경에는 키가 없다.
-- **Track A 채점기·골든 20건(AC-1.8)**: Phase 2 착수 시 `benchmarks/track_a/`와 함께 만든다.
+- **Track A dev 120 / heldout 120**: Phase 1은 합성 골든 20건만 커밋한다. dev/heldout 규모는
+  Phase 2에서 생성기 파라미터를 늘려 만든다(`load_split`이 heldout을 기본 차단).
 - **Docker 이미지 빌드**: Dockerfile은 생성되지만 이 환경에 Docker가 없어 빌드·크기(<300 MB)는
   확인하지 못했다(Phase 3 AC-3.4).
 - **비용 계량의 실제 단가**: `runtime/cost.py`의 기본표는 방출·구조 검증용이며, Phase 2의
