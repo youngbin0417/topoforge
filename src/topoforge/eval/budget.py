@@ -30,10 +30,20 @@ class BudgetGuard:
     def start_generation(self) -> None:
         self._generation_usd = 0.0
 
-    def charge(self, *, item_evals: int = 0, cost_usd: float = 0.0) -> None:
+    def charge(
+        self, *, item_evals: int = 0, cost_usd: float = 0.0, per_generation: bool = True
+    ) -> None:
+        """Record work against the run and, unless it is preparation, against the generation.
+
+        ``per_generation=False`` is for work that a generation needs *before* its rung ladder —
+        the seed baseline and the candidate probe. That work is bounded (a fixed number of items
+        times a fixed pool size) and it is what decides how much the ladder is worth spending; if
+        it filled the generation's budget, a generation could be starved by its own preparation.
+        """
         self.item_evals += item_evals
         self.usd += cost_usd
-        self._generation_usd += cost_usd
+        if per_generation:
+            self._generation_usd += cost_usd
         self._check()
 
     def _check(self) -> None:

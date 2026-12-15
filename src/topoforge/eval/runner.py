@@ -183,7 +183,15 @@ class Evaluator:
         *,
         repetition: int = 0,
         record_outputs: bool = False,
+        preparation: bool = False,
     ) -> EvaluationResult:
+        """Run one genome over ``items``.
+
+        ``preparation`` marks work that a generation needs before its rung ladder — the candidate
+        probe (SPEC §5.6.1). It is charged to the run like any other evaluation (AGENTS §6.3) but
+        not to the generation's ladder budget, so a generation cannot be starved by its own
+        preparation (SPEC §5.11).
+        """
         mode = _provider_mode(self.provider)
         spec = genome_spec(genome)
         self._record = {} if record_outputs else None
@@ -210,7 +218,9 @@ class Evaluator:
                     ran_count += 1
                     spent += result.cost_usd
             if self.guard is not None:
-                self.guard.charge(item_evals=ran_count, cost_usd=spent)
+                self.guard.charge(
+                    item_evals=ran_count, cost_usd=spent, per_generation=not preparation
+                )
         recorded = self._record
         return EvaluationResult(
             genome_id=genome.genome_id,

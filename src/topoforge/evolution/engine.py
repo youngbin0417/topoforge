@@ -34,7 +34,7 @@ from ..eval.dataset import dataset_sha256, load_dataset
 from ..eval.metrics import Metrics, SlaSpec, fitness
 from ..eval.results import ItemResult
 from ..eval.runner import Evaluator
-from ..eval.scheduler import run_asha
+from ..eval.scheduler import run_asha, rung_subsets
 from ..ir import TopologyGenome
 from ..mutator import (
     CROSSOVERS,
@@ -54,6 +54,7 @@ from ..mutator import (
 from ..runtime.provider import Provider, provider_from_mode
 from ..seeds import build_seeds
 from .artifacts import BASELINE_LABEL, GenerationRecord, render_report, write_run
+from .diversity import ProbeReport, probe_and_dedupe
 from .reflection import propose_hints
 from .tracks import TrackSetup, setup_for
 
@@ -115,14 +116,20 @@ def _initial_population(
     *,
     rng: random.Random,
     ctx: MutationContext,
-    size: int,
+    width: int,
     rejected: list[dict[str, Any]],
 ) -> list[TopologyGenome]:
+    """Seeds plus a mutation walk wide enough to probe for distinct behaviours.
+
+    The walk stops at ``width`` rather than at the population size: the probe step that follows
+    keeps one candidate per behaviour, and a walk that stopped at the population size would have
+    nothing left to choose between.
+    """
     population = dedupe(seeds)
     seen = {genome.content_hash() for genome in population}
-    budget = max(16, size * 8)
+    budget = max(16, width * 8)
     attempts = 0
-    while len(population) < size and attempts < budget:
+    while len(population) < width and attempts < budget:
         attempts += 1
         parent = population[rng.randrange(len(population))]
         operator = STRUCTURAL_MUTATIONS[rng.randrange(len(STRUCTURAL_MUTATIONS))]
@@ -159,6 +166,7 @@ def _breed(
     config: RunConfig,
     seen: set[str],
     rejected: list[dict[str, Any]],
+    width: int,
 ) -> list[TopologyGenome]:
     weights = (
         config.mutation.structural,
@@ -168,8 +176,8 @@ def _breed(
     total = sum(weights)
     offspring: list[TopologyGenome] = []
     attempts = 0
-    limit = max(1, config.run.offspring) * config.mutation.max_attempts
-    while len(offspring) < config.run.offspring and attempts < limit:
+    limit = max(1, width) * config.mutation.max_attempts
+    while len(offspring) < width and attempts < limit:
         attempts += 1
         if len(scored) < 2 or total <= 0:
             break
@@ -235,6 +243,73 @@ def _sla_for(config: RunConfig, setup: TrackSetup) -> SlaSpec:
     return config.sla
 
 
+def _probe_slice(items: Sequence[Any], *, config: RunConfig, asha_seed: int) -> list[Any]:
+    """The head of ASHA's own first rung: the items the first cut is decided on (SPEC §5.6).
+
+    Taking the slice from the rung rather than from the whole split does two things. The probe
+    asks the question the cut asks, so it does not drop a candidate for looking identical on
+    items the cut never measures; and the items are re-measured by that rung anyway, so under the
+    shared ``EvalCache`` the kept candidates' probe rows are cache hits there and the probe's
+    budget goes to the candidates it dropped.
+    """
+    if not items or config.diversity.probe_items <= 0:
+        return []
+    rungs = config.asha.rungs
+    subsets = rung_subsets(items, rungs, k_min=config.asha.k_min, seed=asha_seed)
+    return list(subsets[rungs[0]])[: config.diversity.probe_items]
+
+
+async def _diversify(
+    candidates: Sequence[TopologyGenome],
+    *,
+    evaluator: Evaluator,
+    probe_items: Sequence[Any],
+    sla: SlaSpec,
+    config: RunConfig,
+    keep: int,
+    seen: set[str],
+    state: dict[str, bool],
+    rejected: list[dict[str, Any]],
+    log: list[dict[str, Any]],
+) -> list[TopologyGenome]:
+    """Probe the batch and keep one candidate per measured behaviour (SPEC §5.6).
+
+    Without this the generation is a much narrower experiment than its size suggests: the
+    structural operators add structure that does not change what the graph answers, so ASHA ends
+    up cutting a tie between candidates that execute identically (``docs/phase3-verification.md``
+    §3.8). ``probe_items = 0`` in the config turns the step off.
+    """
+    if config.diversity.probe_items <= 0 or len(candidates) <= 1 or state.get("blind", False):
+        return list(candidates[:keep])
+    report: ProbeReport = await probe_and_dedupe(
+        candidates,
+        evaluator=evaluator,
+        probe_items=probe_items,
+        sla=sla,
+        weights=config.fitness,
+        keep=keep,
+        floor=max(2, config.asha.finalists),
+    )
+    for genome_id in report.dropped:
+        rejected.append(
+            {"operator": "-", "reason": "duplicate_behaviour", "codes": [], "genome": genome_id}
+        )
+    log.append(report.as_dict())
+    if not report.narrowed:
+        # The probe declined to cut, so the batch goes on as it came; the extra structures it was
+        # given to choose between were never evaluated and must not block a later generation from
+        # producing them (``seen`` would otherwise shrink the search for the rest of the run).
+        kept_ids = {genome.genome_id for genome in report.kept}
+        for genome in candidates:
+            if genome.genome_id not in kept_ids:
+                seen.discard(genome.content_hash())
+        # A provider that cannot separate candidates (``fixture`` fails every item, so every
+        # candidate has the same signature) will not start separating them because the probe was
+        # run again. The run stops paying for it; ``manifest.diversity`` records the attempt.
+        state["blind"] = True
+    return list(report.kept)
+
+
 async def evolve(
     config: RunConfig,
     *,
@@ -272,8 +347,15 @@ async def evolve(
         max_prompt_growth=config.mutation.max_prompt_growth,
         tools=dict(setup.tool_types),
     )
+    # Two streams from one seed: the initial walk and the breeding draws must not share a state,
+    # or widening the generation (to give the probe something to narrow) would shift every later
+    # offspring and the probe would be blamed for a different search. With separate streams a
+    # wider walk that the probe declines to cut leaves the rest of the run exactly as it was.
+    walk_rng = random.Random(config.run.seed)
     rng = random.Random(config.run.seed)
     rejected: list[dict[str, Any]] = []
+    diversity_log: list[dict[str, Any]] = []
+    probe_state: dict[str, bool] = {}
     metrics_by_id: dict[str, Metrics] = {}
     seed_metrics: list[tuple[str, Metrics]] = []
     seed_labels: dict[str, str] = {}
@@ -283,9 +365,9 @@ async def evolve(
 
     population = _initial_population(
         build_seeds(config.run.track),
-        rng=rng,
+        rng=walk_rng,
         ctx=ctx,
-        size=config.run.population,
+        width=config.diversity.width_for(config.run.population),
         rejected=rejected,
     )
     seen = {genome.content_hash() for genome in population}
@@ -336,6 +418,25 @@ async def evolve(
             # a run that dies on budget from ending with nothing to report.
             for seed_genome in baseline:
                 archive.insert(seed_genome, metrics_by_id[seed_genome.genome_id], 0)
+            # The probe runs after the baseline: the reference measurement is what a truncated
+            # run still has to be able to report, so it may not be the probe that eats the budget.
+            population = await _diversify(
+                population,
+                evaluator=evaluator,
+                probe_items=_probe_slice(
+                    items, config=config, asha_seed=config.run.seed + generation
+                ),
+                sla=sla,
+                config=config,
+                keep=config.run.population,
+                seen=seen,
+                state=probe_state,
+                rejected=rejected,
+                log=diversity_log,
+            )
+            if not population:
+                raise EvalError("the probe left no candidate to evaluate")
+            candidates = population
         result = await run_asha(
             candidates,
             items,
@@ -366,6 +467,11 @@ async def evolve(
             if genome.genome_id in metrics_by_id
         ]
         if not scored:
+            if guard.exhausted:
+                # The budget ran out before this generation measured anything (a probe or the
+                # rungs can trip it). What the archive already holds is the result; a run that
+                # stops on budget is valid evidence (SPEC §5.11), not a crash.
+                break
             raise EvalError("no candidate produced metrics; evaluation is broken")
         # Only the final-rung survivors are comparable: everyone else was measured on a subset.
         by_id = {genome.genome_id: genome for genome in candidates}
@@ -438,10 +544,26 @@ async def evolve(
             config=config,
             seen=seen,
             rejected=rejected,
+            width=config.diversity.width_for(config.run.offspring),
         )
         if not offspring:
             break
-        population = offspring
+        population = await _diversify(
+            offspring,
+            evaluator=evaluator,
+            probe_items=_probe_slice(
+                items, config=config, asha_seed=config.run.seed + generation + 1
+            ),
+            sla=sla,
+            config=config,
+            keep=config.run.offspring,
+            seen=seen,
+            state=probe_state,
+            rejected=rejected,
+            log=diversity_log,
+        )
+        if not population:
+            break
 
     best_elite = _choose_best(archive, config, sla=sla)
     if best_elite is None:
@@ -497,6 +619,7 @@ async def evolve(
         "pareto_front": len(pareto["front"]),
         "sla": sla.model_dump(mode="json"),
         "reflections": reflections,
+        "diversity": diversity_log,
         "config": config.model_dump(mode="json"),
         "notes": notes,
     }

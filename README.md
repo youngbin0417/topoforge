@@ -6,7 +6,7 @@ no LangGraph, no LangChain, no runtime library to learn.
 
 ```text
 TopologyGenome (typed DAG)  →  asyncio executor  →  emit  →  bootable FastAPI service
-seeds → mutate (S-1..S-7, R-1..R-4, C-1) → ASHA rungs → MAP-Elites (cost × latency) → pareto.json
+seeds → mutate (S-1..S-7, R-1..R-4, C-1) → behaviour probe → ASHA rungs → MAP-Elites (cost × latency) → pareto.json
 ```
 
 Two benchmarks pull in opposite directions, which is the claim the engine has to earn:
@@ -28,12 +28,13 @@ TopoForge at run time.
 flowchart LR
     SEED["Seeds → IR<br/>typed DAG · 6 node kinds"]
     MUT["Mutator<br/>S-1..S-7 · R-1..R-4 · C-1"]
+    PROBE["Behaviour probe<br/>one per way of answering"]
     ASHA["ASHA evaluator<br/>rung 10 → 30 → 100%"]
     MAP["MAP-Elites<br/>cost × p95 → Pareto"]
     EMIT["JIT emitter<br/>codegen + 8-step gate"]
     SVC["Standalone service<br/>topoforge import 없음"]
 
-    SEED --> MUT --> ASHA --> MAP
+    SEED --> MUT --> PROBE --> ASHA --> MAP
     MAP -->|"선택한 genome"| EMIT -->|"8/8 pass"| SVC
     ASHA -. "실패 트레이스 · selection" .-> MUT
     EMIT -. "step skip" .-> EVID["emit_verified=false<br/>emission_manifest.json"]
@@ -49,8 +50,21 @@ flowchart LR
   provider may propose the correction, but the operator still enforces its caps and falls back to
   a fixed sentence.
 - **The budget is spent in rungs, not sweeps.** ASHA runs 10% → 30% → 100% with η=3 on paired
-  subsets, so rivals are always compared on the same items. Only final-rung metrics enter the
-  archive: a genome measured on 10% of the dev set is not comparable with one measured on 100%.
+  subsets, so rivals are always compared on the same items. A rung cuts on **every item its
+  candidates have been measured on in this run**, not just the current subset — the earlier items
+  were already paid for, and a 20-item first rung otherwise decides the run on `genome_id` order —
+  and no non-final rung cuts below `finalists` (3), so the three-way CI comparison actually runs.
+  Only final-rung metrics enter the archive: a genome measured on 10% of the dev set is not
+  comparable with one measured on 100%.
+- **A generation is probed for behaviour before it is evaluated.** A structural edit can decorate an
+  answer path without changing it — a second verifier on a schema the model already satisfies, a
+  vote over replicas that agree, a field split that merges back — so distinct `content_hash` values
+  still *execute* the same way (18 candidates, 4-5 distinct outcomes on Track A dev). Each generation
+  is walked twice as wide as its slots, each candidate is fingerprinted on the head of ASHA's own
+  first rung, and one representative per fingerprint survives. Because those are the same items the
+  first rung re-measures, the kept candidates' probe rows are cache hits there: the probe costs the
+  candidates it dropped, and `manifest.json` records `probed / behaviours / kept / dropped` per
+  generation. `[diversity] probe_items = 0` turns it off.
 - **The archive is deterministic.** Cells are integer log-cost × log-latency bins per track (8 × 8
   by default) and replacement is lexicographic (SLA, fitness, cost, p95, genome hash). The Pareto
   set is drawn from SLA-satisfying elites, and says `sla_satisfied: false` when none qualifies.
@@ -199,9 +213,9 @@ about this image, and exactly what it cannot.
 | `src/topoforge/runtime/` | framework-free executor, provider adapters, tracing, cost, FastAPI factory — **copied into emitted services** |
 | `src/topoforge/emitter/` | code generation, emit gate (8 steps), emission manifest, `EVAL_REPORT.md` |
 | `src/topoforge/mutator/` | structural (S-1..S-7), reflective (R-1..R-4), crossover (C-1), selection; validates every child |
-| `src/topoforge/eval/` | dataset adapter, in-process or sandboxed runner, metrics, cache, budget guard, ASHA scheduler |
-| `src/topoforge/archive/` | MAP-Elites grid (log cost × latency bins) and Pareto extraction |
-| `src/topoforge/evolution/` | generation loop, per-track wiring, `bench`, the `bench-compare` report and its stdlib Pareto chart (`pareto_chart.py`), artifacts (`runs/{run_id}/`) |
+| `src/topoforge/eval/` | dataset adapter, in-process or sandboxed runner, metrics, cache, budget guard, ASHA scheduler (accumulated-evidence cut, `finalists` floor) |
+| `src/topoforge/archive/` | MAP-Elites grid (log cost × latency bins) and Pareto extraction; sub-bin p95 differences defer to the genome hash so a rerun keeps the same elite |
+| `src/topoforge/evolution/` | generation loop, the behavioural probe (`diversity.py`) and the widening it needs, per-track wiring, `bench`, the `bench-compare` report and its stdlib Pareto chart (`pareto_chart.py`), artifacts (`runs/{run_id}/`) |
 | `src/topoforge/config.py` | `topoforge.toml` loader; defaults are `provider_mode="fixture"` |
 | `src/topoforge/benchmarks/track_a/` | Track A schema, synthetic golden + dev sets and the pure field-level scorer |
 | `src/topoforge/benchmarks/track_b/` | incident schema (12 causes), synthetic generator, 12k runbook corpus + BM25 tool, scorer, simulated stand-in |
@@ -227,6 +241,11 @@ to the table in `runtime/cost.py` for an exact number.
 triage stand-in with a modelled defect rate, for structure experiments), `replay` (recorded
 answers) and `real`. Only `real` may be quoted as accuracy, latency or cost.
 
+`[diversity]` holds the candidate probe: `probe_items` (default 8, `0` turns the probe off and
+restores "evaluate every structurally distinct mutant"), `width_factor` and `width_min` (how much
+wider than the population a generation is walked). `[asha] finalists` is both the last rung's
+comparison width and the floor the probe refills to — a pool of one cannot breed.
+
 ## Evidence, not adjectives
 
 Every claim about behaviour comes with a file: `artifacts/emission_manifest.json` records each
@@ -236,7 +255,10 @@ Without a real-provider run (`TF_ALLOW_REAL=1`, `TF_API_KEY`), `emit_verified` s
 
 The same rule governs evolution, bench and the comparison: `runs/{run_id}/report.md`,
 `pareto.json`, `bench/bench-*/report.md`, `bench/compare/report.md` (and the chart's tooltips) and
-`manifest.json` carry `provider_mode` and `n_items` next to every number,
+`manifest.json` carry `provider_mode` and `n_items` next to every number, and `manifest.json` also
+records what the probe did per generation (`diversity[]`: probed, behaviours, kept, dropped,
+item_evals) with each dropped candidate written to `mutations_rejected.jsonl` as
+`duplicate_behaviour`.
 `scripts/verify_claims.py` re-checks that mechanically, and a run that stops on budget keeps its
 results with `budget_truncated: true` instead of pretending to have finished.
 
@@ -245,6 +267,7 @@ results with `budget_truncated: true` instead of pretending to have finished.
 Phase 1 (IR, runtime, emitter, Track A scorer, CLI, gate), Phase 2 (structural mutation, ASHA,
 archive) and Phase 3 (reflective mutation, Track B, branch merge, bench, sandbox) are implemented;
 Track A/B real-provider numbers stay `[T2]` until they are measured with a real key. See
-`docs/phase3-verification.md` for the current record, including what is **not** verified, and
+`docs/phase3-verification.md` for the current record — §3.8 for the ASHA cut, §3.10 for the
+behavioural probe and its 60-seed before/after — including what is **not** verified, and
 `docs/docker-verification.md` for the image: build context, env passthrough and what still needs a
 Docker daemon.

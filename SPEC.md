@@ -146,10 +146,10 @@ runs/2026-12-14T21-00-00_a_seed7/
    ┌──────────────────────────────────────────────────────────┐
    │ 1. 진화 루프 (세대 g = 0..G)                              │
    │                                                          │
-   │   population ──► mutator ──► offspring                     │
-   │        │            ▲            │                        │
-   │        │            │            ▼                        │
-   │        │        archive ◄── eval(ASHA 10/30/100)          │
+   │   population ──► mutator ──► 후보 풀 ──► probe(행동 지문)       │
+   │        │            ▲            │            │              │
+   │        │            │            │            ▼              │
+   │        │        archive ◄── eval(ASHA 10/30/100) ◄───────────┘
    │        │            │            │                        │
    │        │            └── best ◄───┘ (metrics)               │
    │        └──────── selection (tournament + elitism)          │
@@ -167,6 +167,10 @@ runs/2026-12-14T21-00-00_a_seed7/
                                      └──────────────────────┘
 ```
 
+세대마다 변이 결과를 곧바로 평가하지 않는다. 슬롯의 2배(기본값)로 **후보를 넓게** 만든 뒤,
+ASHA 첫 rung 앞부분 8항목으로 **행동 지문**을 재고 지문이 같은 후보는 대표 1개만 남긴다(§5.6.1).
+지문은 실행 결과에서만 나오므로, 구조만 다르고 같은 답을 내는 후보에 ASHA 예산을 쓰지 않는다.
+
 ### 2.2 컴포넌트 책임 경계
 
 | 컴포넌트 | 하는 일 | 하지 않는 일 |
@@ -174,6 +178,7 @@ runs/2026-12-14T21-00-00_a_seed7/
 | `ir/` | 타입 시스템, 노드·그래프·게놈 모델, 정적 검증 | I/O, 네트워크, 환경변수, 난수, 파일 쓰기 |
 | `mutator/` | 게놈 → 게놈 변환 (구조·반성·교차), 선택 | 평가, 실행, 파일 쓰기 |
 | `eval/` | 데이터 로딩, 샌드박스 실행, 채점, 지표 계산, ASHA 스케줄 | 게놈 수정, 코드 생성 |
+| `evolution/` | 세대 루프, 행동 지문 probe(§5.6.1), 트랙 배선, 아티팩트·bench 리포트 | IR 정의, 채점 규칙 |
 | `archive/` | MAP-Elites 배치·교체, 파레토 추출 | 평가, 실행 |
 | `emitter/` | 게놈 → 코드 트리, 방출 게이트 실행 | 탐색, 채점 |
 | `runtime/` | 실행기·트레이스·비용 계량·FastAPI 팩토리 (방출 코드의 원본) | 게놈 생성, 탐색 |
@@ -182,9 +187,10 @@ runs/2026-12-14T21-00-00_a_seed7/
 **의존 방향은 한쪽으로만 흐른다.**
 
 ```text
-cli → { mutator, eval, archive, emitter }
+cli → { mutator, eval, archive, emitter, evolution }
 mutator → ir
 eval    → ir, runtime
+evolution → config, archive, mutator, eval, seeds
 archive → ir, eval(metrics 타입만)
 emitter → ir, runtime(template 원본)
 runtime → ir (타입 참조만)
@@ -1470,10 +1476,30 @@ elitism             = 2       (상위 2개 무조건 생존)
 selection           = tournament(k=3, fitness)
 mutation rate       = 개체당 1회 (S:R:C 비율 = 6:5:2 가중 추첨)
 dedupe              = content_hash 동일 개체는 평가하지 않음
+probe               = 폭 width = max(8, 2 × 슬롯)만큼 후보를 만들고,
+                      ASHA 첫 rung 앞 8항목 행동 지문으로 같은 지문은 대표 1개만 남김 (§5.6.1)
 stop                = G 세대 도달 | 예산 소진 | 5세대 연속 best 개선 < 1e-3
 ```
 
 `runs/{run}/generation_{g:03d}/population.jsonl`에 각 개체의 `genome_id, fitness, metrics_ref, parents, operators`를 남긴다.
+
+#### 5.6.1 후보 다양성 — 행동 지문(probe)
+
+구조 변이는 답 경로를 **장식**할 수 있다: 이미 통과하는 스키마에 verifier를 하나 더 달거나, 같은 객체를 돌려주는 replica에 투표를 붙이거나, 필드를 나넼다가 같은 객체로 합치는 변이는 `content_hash`가 달라도 **실행 결과가 같다**. Track A dev 120건에서 18개 구조가 4~5가지 결과로 접혔고, 그 동점이 첫 rung에서 `genome_id`(콘텐츠 해시) 순서로 잘려 최고 후보가 탈락했다(`docs/phase3-verification.md` §3.8). 구조 서명으로는 구분할 수 없고, 실행만이 구분한다.
+
+| 규칙 | 구현 |
+|---|---|
+| 후보 폭 | 세대마다 `width = max(width_min, max(slots, round(slots × width_factor)))`. 기본 `width_factor=2.0`, `width_min=8` → 16슬롯 세대는 32개를 만든 뒤 16개로 좁힌다 |
+| 지문(signature) | probe 항목별 `(item_id, passed)`를 정렬한 튜플. pass_rate·p95·cost가 아니라 **어떤 항목을 맞혔는지**다 |
+| probe 항목 | ASHA 첫 rung 부분집합의 앞 `probe_items`(기본 8)개. 컷이 보는 항목으로 컷을 미리 묻고, 같은 항목을 rung이 다시 재므로 공유 `EvalCache`에서 **히트**한다 |
+| 대표 선택 | 그룹마다 `(fitness, 모델 tier 강도, −cost, genome_id)` 최대. 지문이 같은 후보는 표본 밖 항목에서만 다르므로, 그 미지의 항목에는 더 강한 모델이 남는다 |
+| 하한(floor) | `max(2, asha.finalists)`. 지문이 하나뿐인 세대는 "탑색"이 아니라 "상태"이므로, 하한까지 차선 후보를 채워 교배와 rung 비교가 성립하게 한다 |
+| 미측정 후보 | 예산이 먼저 소진돼 probe를 못 돌린 후보는 **버리지 않고 유지**한다(모르는 것 ≠ 중복) |
+| 기록 | `manifest.json`의 `diversity[]`에 세대별 `probed·behaviours·kept·dropped·item_evals`, 버린 후보는 `mutations_rejected.jsonl`에 `reason="duplicate_behaviour"` |
+| 끄기 | `[diversity] probe_items = 0` → 폭만 남기고 좁히지 않는다(변이 결과 전부 평가하는 이전 동작) |
+| 예산 | probe도 측정이므로 예산에 계상한다(AGENTS §6.3). 단, 남은 후보의 probe 행은 첫 rung에서 캐시 히트라 **버린 후보의 probe만** 실제 지출이다 |
+
+전후(18후보 슬롯, 60시드, `docs/phase3-verification.md` §3.10): Phase 2 55/60 → **59/60**, Phase 3 57/60 → **60/60**, 돌려준 후보의 평균 fitness 0.841 → **0.905**(Phase 3). 항목-평가는 전량 대비 43.3% → **40.1%**(캐시 없이 센 값, §5.8의 문서 기준과 같다).
 
 ### 5.7 샌드박스 평가기
 
@@ -1492,36 +1518,53 @@ stop                = G 세대 도달 | 예산 소진 | 5세대 연속 best 개�
 
 ### 5.8 ASHA 스케줄러
 
-rung = `[0.1, 0.3, 1.0]`, `η = 3`, `k_min = 20` 항목.
+rung = `[0.1, 0.3, 1.0]`, `η = 3`, `k_min = 20` 항목, 비최종 rung 하한 `finalists = 3`.
 
 ```text
-def asha(candidates, dataset, rungs=(0.1, 0.3, 1.0), eta=3, k_min=20, budget_item_evals):
-    alive = candidates
+def asha(candidates, dataset, rungs=(0.1, 0.3, 1.0), eta=3, k_min=20, finalists=3):
     rng = Random(seed)
     subsets = {r: rng.sample(dataset.dev, max(k_min, round(len(dataset.dev) * r))) for r in rungs}
+    evidence = {}                 # 후보별로 이 실행에서 평가한 모든 항목 행 (item_id → row)
+    alive = candidates
     for r in rungs:
-        subset = subsets[r]              # 후보 전체가 같은 부분집합 (paired comparison)
-        results = {}
+        subset = subsets[r]       # 후보 전체가 같은 부분집합 (paired comparison)
         for g in alive:
             if budget exhausted: truncate and mark "budget_truncated"
-            results[g] = evaluate(g, subset)     # 실패 항목 포함, 중단 없음
-        if r is not rungs[-1]:
-            alive = top_k(results, k=max(1, len(alive) // eta))
-    return best(alive, key=fitness), results
+            evidence[g].update({row.item_id: row for row in evaluate(g, subset)})
+        ranked = sorted(alive, key=lambda g: fitness(aggregate(evidence[g])))   # 누적 증거로 컷
+        if r is rungs[-1]:
+            alive = ranked[:finalists]
+        else:
+            alive = ranked[:max(len(ranked) // eta, finalists)]                 # 하한 유지
+    return best_with_repeats(alive, subsets[rungs[-1]], repeats), evidence
 ```
 
-**예산 계산 (실측한 시뮬레이션, 60개체 × 120문항 dev, η=3, k_min=20)**
+**왜 rung 부분집합만으로 자르지 않는가** (PR #6, `docs/phase3-verification.md` §3.8)
 
-| rung | 생존 개체 | 항목 수 | 항목-평가 |
+1. **이미 지불한 증거를 버리지 않는다.** 살아남은 후보는 앞 rung에서 이미 항목을 평가받았다. 그 행을 버리고 현재 subset만 보면 20항목 첫 rung에서 16후보가 `pass_rate 0.85`로 완전 동률이 되고, 정렬 키 두 번째 항인 `genome_id`(콘텐츠 해시)가 승자를 정한다. 누적 증거(union)로 자르면 살아남은 후보 모두 같은 항목 집합을 본 상태이므로 paired 비교 성질은 그대로이고 **추가 항목 평가는 0건**이다.
+2. **`finalists = 3`은 도달 가능해야 한다.** 18후보·η=3에서 순수 `//eta` 컷은 18 → 6 → 2로 마지막 rung에 2후보만 오고, 3후보 CI 비교(아래 노이즈 규칙)가 실행되지 않는다. 비최종 rung에서 `finalists` 밑으로 자르지 않으면 18 → 6 → 3이 된다.
+
+**예산 (18후보 × 120문항, η=3, k_min=20, 하한 적용)**
+
+| rung | 생존 후보 | 항목 수 | 항목-평가 |
 |---|---|---|---|
-| 0.1 | 60 | 20 | 1,200 |
-| 0.3 | 20 | 36 | 720 |
-| 1.0 | 6 | 120 | 720 |
-| 합계 | | | **2,640 = 전량 평가(7,200)의 36.7%** |
+| 0.1 | 18 | 20 | 360 |
+| 0.3 | 6 | 36 | 216 |
+| 1.0 | 3 | 120 | 360 |
+| 합계 | | | **936 = 전량(2,160)의 43.3%** |
 
-300개 시드로 반복했을 때 **참 최적해가 최종 rung까지 살아남은 비율 72.7%**. 즉 예산은 1/3로 줄지만 최적해를 절대 놓치지는 않는다. 이 손실을 줄이는 것이 §12 Phase 2의 과제다(쌍대 비교·최종 후보 반복 평가 k=3).
+AC-2.3의 상한은 45%이므로, 하한이 추가한 세 번째 후보(120건)는 그 안에 들어온다. 후보군을 행동 지문으로 좁힌 실행(§5.6.1)은 같은 조건에서 **40.1%**를 쓴다 — 후보 수가 줄어든 만큼 rung 평가가 줄고, probe는 첫 rung 항목이라 남은 후보에게 캐시 히트이기 때문이다.
 
-**노이즈 경고**: 120문항 dev에서 `pass_rate ≈ 0.6`이면 1회 평가의 표준오차는 약 4.5%p다. **단일 rung에서 5%p 미만 차이는 순위로 쓰지 않는다.** 최종 후보 3개는 `k=3` 반복 후 평균±95% CI로 비교하고, CI가 겹치면 더 싼/빠른 쪽을 고른다(동점 규칙: cost → p95).
+**실측 (실제 스케줄러, 고정 후보군 18개, 시드 1~60)**
+
+| 후보군 | PR #6 이전 | PR #6 이후 | PR #9(probe) 이후 |
+|---|---|---|---|
+| Phase 2 (S-1..S-4) | 55/60 | 55/60 | **59/60** |
+| Phase 3 (S-1..S-5, S-7) | 48/60 | 57/60 | **60/60** |
+
+스케줄러 설계 때 쓴 시뮬레이션(60개체×120문항, 전량의 36.7%, 300시드에서 참 최적 생존 72.7%)은 근거 기록으로만 남긴다. 실제 구현의 예산은 위 18후보 표로 확인하고, 정답률은 60시드 실측이 대체한다.
+
+**노이즈 경고**: 120문항 dev에서 `pass_rate ≈ 0.6`이면 1회 평가의 표준오차는 약 4.5%p다. **단일 rung에서 5%p 미만 차이는 순위로 쓰지 않는다.** 최종 후보는 `repeats`회 반복 후 평균±95% CI로 비교하고, CI가 겹치면 더 싼/빠른 쪽을 고른다(동점 규칙: cost → p95). 결정적 제공자(fixture/simulated)에서는 반복이 캐시 히트라 구간이 0으로 접혀 동점 규칙이 실제로 결정한다.
 
 ### 5.9 메트릭 정의
 
@@ -1536,7 +1579,7 @@ def asha(candidates, dataset, rungs=(0.1, 0.3, 1.0), eta=3, k_min=20, budget_ite
 | `tokens_per_run` | 항목 1건 평균 토큰 | in/out 분리 저장 |
 | `schema_violation_rate` | 스키마 위반 항목 비율 | 위반 ≥1회(재시도·repair 후 최종 기준) / N |
 | `latency_source` | 측정 위치 | `"server"` \| `"client"` \| `"inproc"` — 섞으면 비교 금지 |
-| `provider_mode` | 실행 조건 | `"fixture"` \| `"replay"` \| `"real"` |
+| `provider_mode` | 실행 조건 | `"fixture"` \| `"simulated"` \| `"replay"` \| `"real"` |
 
 **지연 측정 규약**
 
@@ -1547,7 +1590,7 @@ def asha(candidates, dataset, rungs=(0.1, 0.3, 1.0), eta=3, k_min=20, budget_ite
 ### 5.10 재현성
 
 - 모든 실행은 `manifest.json`에 `run_seed`, `topoforge_version`, `git_commit`, `python_version`, `pydantic_version`, `dataset_sha256`, `golden_sha256`, `pricing_version`, `provider_mode`를 남긴다.
-- 같은 `run_seed` + 같은 데이터 + 같은 `provider_mode="fixture"`면 **결과가 비트 단위로 같아야** 한다. 다르면 버그다(테스트: `test_reproducibility.py`).
+- 같은 `run_seed` + 같은 데이터 + 같은 `provider_mode="fixture"`면 **결과가 비트 단위로 같아야** 한다. 다르면 버그다(테스트: `test_reproducibility.py`). probe(§5.6.1)도 예외가 아니다 — probe 슬라이스는 `run_seed`에서 파생하고, 대표 선택은 `(fitness, tier, −cost, genome_id)`의 결정적 순서라 같은 시드의 좁혀진 후보군이 같다(`tests/integration/test_diversity_evolve.py`).
 - `provider_mode="real"`은 제공자 비결정성 때문에 동일 결과를 보장하지 않는다. 대신 `k=3` 반복 후 평균±CI로 보고한다.
 
 ### 5.11 예산 가드
@@ -1597,8 +1640,10 @@ def insert(genome, metrics) -> Cell | None:
 1. SLA 충족(`sla_ok`)이 우선 (True > False)
 2. `fitness` 높은 쪽
 3. `cost` 낮은 쪽
-4. `p95` 낮은 쪽
+4. `p95` 낮은 쪽 — **같은 칸 안에서는 비교하지 않는다**. 한 칸의 두 엘리트는 이미 같은 latency 빈에 있으므로 그 사이의 p95 차이는 그리드가 표현할 수 있는 것보다 작고, 벽시계 잡음이다. 이걸 비교하면 동일 fitness·동일 cost인 두 엘리트의 승자가 실행마다 바뀌어 AC-2.6(비트 동일)이 꺠진다. 구현은 차이가 칸 경계를 넘지 않으면 `_same_p95`(`max(1 ms, 1%)`)를 거쳐 genome_hash로 넘긴다(`archive/map_elites.py`).
 5. `genome_hash` 사전순 (완전 결정성 확보)
+
+빈 사이에서는 4번이 그대로 적용된다 — 칸이 다르면 p95 차이는 그리드가 실제로 구분한 차이다.
 
 ### 6.3 파레토 프론티어
 
@@ -1742,12 +1787,20 @@ def build_executor() -> Executor:
 
 ### 7.4 Dockerfile
 
-- 멀티스테이지: `python:3.12-slim` 빌드 → 런타임.
-- `uv sync --frozen --no-dev`로 의존성 설치. 빌드 도구는 최종 이미지에 남기지 않는다.
-- 비루트 사용자 `uid=10001`, `USER app`.
-- `HEALTHCHECK CMD python -c "import httpx;httpx.get('http://127.0.0.1:8000/healthz').raise_for_status()"`.
-- 목표 크기 **< 300 MB**(`python:3.12-slim` + httpx + pydantic + fastapi).
-- `--no-cache-dir`, `.dockerignore`에 `tests/`, `artifacts/`.
+방출 서비스는 자기 이미지를 갖는다(`emitter/templates/Dockerfile.j2`). 이미지 하나가 모든 엔드포인트를 실행하고(D-1), 어떤 엔드포인트인지는 **레이어가 아니라 기동 시 환경변수**가 정한다.
+
+| 항목 | 구현 |
+|---|---|
+| 빌드 | 멀티스테이지: `python:3.12-slim` builder → `python:3.12-slim` runtime. `uv sync --no-dev --no-install-project` — 의존성만 깔아 build backend(hatchling)를 이미지에 남기지 않는다 |
+| 사용자 | `useradd --uid 10001` + `USER app`, HOME 새로 부여 |
+| 기동 | `CMD ["python", "main.py"]` (exec form → uvicorn이 PID 1, `docker stop`의 SIGTERM 직접 수신). `TF_HOST`/`TF_PORT`는 `config.load_settings()`가 읽어 포트가 명령줄에 고정되지 않는다 |
+| 헬스체크 | `HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3` → `urllib`로 `http://127.0.0.1:$TF_PORT/healthz` 200 확인. Track B의 12,000건 인덱스가 import 시 만들어지므로 start-period 15초 |
+| 컨텍스트 | `build/<track>/service/`. `.dockerignore`가 `tests/`, `artifacts/`, `.env`, 키 파일을 뺀다. Track B 툴 번들(`tools/` + 12,000건 코퍼스)은 **포함**한다 |
+| 비밀 | `TF_API_KEY`(값) 또는 `TF_API_KEY_FILE`(마운트한 파일). 파일이 있으면 변수 없이 읽고, 기동 로그는 `key_source=env\|file`만 남긴다 — 키 값, `docker inspect` 노출 없음 |
+| compose | `docker-compose.yml.j2`가 같은 변수와 `${TF_PORT}` 게시 포트로 서비스를 띄운다 |
+| 크기 | 목표 **< 300 MB**. 데몬이 있는 환경에서 `docker images`로 확인(이 저장소를 만든 환경에는 데몬이 없어 **미검증**, 추정 180~220 MB) |
+
+`make docker-context`는 데몬 없이 컨텍스트만 검사하고(양 트랙), `make docker-check`/`docker-check-b`는 빌드·기동·`/healthz`·`/v1/run`·`docker inspect`의 health·`TF_PORT` 오버라이드·Track B 번들 실행을 확인한다. 데몬 없이 무엇을 증명했고 무엇을 못 했는지는 `docs/docker-verification.md`에 있다.
 
 ### 7.5 `EVAL_REPORT.md`
 
@@ -1935,8 +1988,12 @@ population = 16
 offspring = 32
 max_item_evals = 40000
 max_usd = 8.0
+max_usd_per_generation = 1.0
 concurrency = 8
-provider_mode = "real"        # "fixture" | "replay" | "real"
+deadline_ms = 30000            # track b는 8600을 쓴다
+provider_mode = "fixture"      # "fixture" | "simulated" | "replay" | "real"
+                               # 기본값은 fixture — 사고로 돈을 쓴 실행이 없다
+sandbox = false                # 항목당 서브프로세스(§5.7)
 
 [sla]
 min_pass_rate = 0.95
@@ -1952,16 +2009,32 @@ split = "dev"
 rungs = [0.1, 0.3, 1.0]
 eta = 3
 k_min = 20
+finalists = 3                  # 비최종 rung 하한 — 도달 가능해야 한다(§5.8)
+repeats = 1                    # 최종 후보 반복 횟수(CI 비교)
 
 [archive]
 cost_bins = 8
 latency_bins = 8
 calibrate = true
 
+[diversity]                    # §5.6.1
+probe_items = 8                # 0이면 probe를 끈다(이전 동작)
+width_factor = 2.0
+width_min = 8
+
 [mutation]
-weights = {structural = 6, reflective = 5, crossover = 2}
+structural = 6.0
+reflective = 5.0
+crossover = 2.0
 max_prompt_growth = 0.2
 max_nodes = 12
+max_attempts = 8
+
+[evolution]
+elitism = 2
+tournament_k = 3
+patience = 5
+improvement_epsilon = 0.001
 
 [emit]
 out = "build/track_a"
@@ -2050,9 +2123,9 @@ objective = "balanced"        # "cost" | "latency" | "balanced"
 |---|---|---|
 | AC-2.1 | 변이 1,000회 적용 시 예외 0, 폐기율 < 50% | `tests/integration/test_mutation_fuzz.py` |
 | AC-2.2 | 모든 변이 결과가 `validate_graph` 통과 또는 코드 있는 진단 | 위 테스트에서 진단 코드 수집 |
-| AC-2.3 | ASHA가 전량 평가 대비 항목-평가 ≤ 45%로 같은 best를 찾음 (dev, 5시드) | `scripts/asha_ablation.py` 출력 |
+| AC-2.3 | ASHA가 전량 평가 대비 항목-평가 ≤ 45%로 같은 best를 찾음 (dev, 5시드) | `tests/integration/test_asha.py`(Phase 2·3 후보군 × 5시드 = 10케이스), 60시드 결과는 `docs/phase3-verification.md` §3.8·§3.10 |
 | AC-2.4 | 증분 탐색으로 best `pass_rate`가 최고 시드 대비 +15%p 이상 (5시드 평균) | `report.md` §2 |
-| AC-2.5 | 아카이브 8×8 중 ≥ 8칸 채움, `pareto.json` ≥ 3개 | `topoforge archive ls` |
+| AC-2.5 | 아카이브 8×8 중 ≥ 8칸 채움, `pareto.json` ≥ 3개 | `topoforge archive ls`. `fixture`는 비용이 0이라 cost 축이 한 칸으로 붕괴해 상한이 8칸이다(§6.1, `docs/phase2-evolution-verification.md` §3.5) |
 | AC-2.6 | 동일 시드 재실행 시 `genome_id`·`pass_rate` 비트 동일 (fixture) | `tests/test_reproducibility.py` |
 | AC-2.7 | 예산 초과 시 중단되고 `budget_truncated: true` 기록 | `tests/integration/test_budget_guard.py` |
 | AC-2.8 **[T2]** | 5시드 중 최소 1개에서 Track A dev `pass_rate ≥ 0.85` (실측) | `runs/*/report.md` §1 |
