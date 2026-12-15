@@ -77,6 +77,34 @@ class MutationSection(BaseModel):
     max_attempts: int = Field(default=8, ge=1, le=64)
 
 
+class DiversitySection(BaseModel):
+    """Behavioural probe: what a generation spends to keep its candidates apart (SPEC §5.6).
+
+    ``probe_items`` items are run per candidate to fingerprint it; candidates with an identical
+    fingerprint collapse to one representative. ``probe_items = 0`` turns the step off and
+    restores the pre-diversity behaviour (every structurally distinct mutant is evaluated).
+    ``width_factor`` is how many structures a generation generates per candidate slot before the
+    probe narrows them, so a wider generation costs probe items, not rung evaluations.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    probe_items: int = Field(default=8, ge=0, le=120)
+    width_factor: float = Field(default=2.0, ge=1.0, le=16.0)
+    width_min: int = Field(default=8, ge=2, le=512)
+
+    def width_for(self, slots: int) -> int:
+        """How many structures to generate for ``slots`` candidate slots.
+
+        With the probe off there is nothing to narrow, so the walk is exactly as wide as the
+        slots — widening it would only fill the ``seen`` set with candidates that are never
+        evaluated, and a later generation then cannot produce them.
+        """
+        if self.probe_items <= 0:
+            return slots
+        return max(self.width_min, max(slots, round(slots * self.width_factor)))
+
+
 class EvolutionSection(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -102,6 +130,7 @@ class RunConfig(BaseModel):
     asha: AshaSection = Field(default_factory=AshaSection)
     archive: ArchiveSection = Field(default_factory=ArchiveSection)
     mutation: MutationSection = Field(default_factory=MutationSection)
+    diversity: DiversitySection = Field(default_factory=DiversitySection)
     evolution: EvolutionSection = Field(default_factory=EvolutionSection)
     fitness: FitnessWeights = Field(default_factory=FitnessWeights)
     emit: EmitSection = Field(default_factory=EmitSection)
@@ -147,6 +176,7 @@ __all__ = [
     "ArchiveSection",
     "AshaSection",
     "DatasetSection",
+    "DiversitySection",
     "EmitSection",
     "EvolutionSection",
     "MutationSection",

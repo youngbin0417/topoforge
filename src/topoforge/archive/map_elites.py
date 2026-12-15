@@ -152,13 +152,32 @@ def rank_key(elite: Elite, sla: SlaSpec, weights: FitnessWeights) -> tuple[int, 
     )
 
 
-def better(candidate: Elite, current: Elite, sla: SlaSpec, weights: FitnessWeights) -> bool:
-    """True when ``candidate`` replaces ``current`` in its cell (SPEC §6.2, p95 within noise)."""
+def better(
+    candidate: Elite,
+    current: Elite,
+    sla: SlaSpec,
+    weights: FitnessWeights,
+    *,
+    spec: GridSpec | None = None,
+) -> bool:
+    """True when ``candidate`` replaces ``current`` in its cell (SPEC §6.2, p95 within noise).
+
+    ``spec`` is the grid the two are competing in. Inside one cell both elites already share a
+    latency *bin*, so a p95 difference between them is smaller than the grid can express — it is
+    the wall clock talking, not the candidate. Comparing it anyway let the measurement pick which
+    of two otherwise identical elites held a cell, and two runs of the same seed then disagreed
+    (AC-2.6); with the grid supplied, sub-bin differences defer to the genome hash.
+    """
     left = rank_key(candidate, sla, weights)
     right = rank_key(current, sla, weights)
     if left[:3] != right[:3]:
         return left[:3] < right[:3]
-    if not _same_p95(candidate.metrics.p95_latency_ms, current.metrics.p95_latency_ms):
+    same_bin = spec is not None and spec.latency_index(
+        candidate.metrics.p95_latency_ms
+    ) == spec.latency_index(current.metrics.p95_latency_ms)
+    if not same_bin and not _same_p95(
+        candidate.metrics.p95_latency_ms, current.metrics.p95_latency_ms
+    ):
         return candidate.metrics.p95_latency_ms < current.metrics.p95_latency_ms
     return candidate.genome.genome_id < current.genome.genome_id
 
@@ -180,7 +199,7 @@ class Archive:
         cell = self.spec.cell(metrics)
         candidate = Elite(genome=genome, metrics=metrics, generation=generation)
         current = self._cells.get(cell)
-        if current is None or better(candidate, current, self.sla, self.weights):
+        if current is None or better(candidate, current, self.sla, self.weights, spec=self.spec):
             self._cells[cell] = candidate
             return current
         return None
